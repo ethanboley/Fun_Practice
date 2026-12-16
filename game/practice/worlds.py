@@ -288,8 +288,9 @@ class WorldOne:
                 return True
 
             print()
-            dprint(f'<<------- {self.name} ------->>',.085)
+            dprint(f'<<------->> {self.name} <<------->>',.085)
             input(f'{self.pc.progress}/32 - {self.number}\n')
+            time.sleep(1)
 
             self.world_options = self.update_world_options()
 
