@@ -8,6 +8,7 @@ from stuffs_that_do import init_spells, weapons
 
 class Player:
     world = 1
+    mercy = 0
     def __init__(self, name, gender, hp, atk, xp, level, accuracy, col,
                  location='1-1', progress=0, asleep=False, poisoned=False,
                  blessed=False, confused=False, frightened=False,
@@ -157,6 +158,9 @@ class Fighter(Player):
         # self.shield = None # introduced in kedren main
         self.monsters_seen = set()
         self.mercy = 0
+        self.visited_rooms = {}
+        self.map_state = None
+        self.bonus_encounters = []
 
     def attack(self, enemy, xp_thresholds):
         if self.auto_battle:
@@ -188,7 +192,7 @@ class Fighter(Player):
         else:
             dprint('Ready?', .05)
             time.sleep(.75)
-            input()
+            dinput()
             hit_value = attack_timing_window(enemy, self)
             if self.mercy == 3:
                 hit_value -= 200
@@ -252,6 +256,8 @@ class Fighter(Player):
         try:
             from gui_windows import run_point_allocation_gui
             return run_point_allocation_gui(self)
+        except GameExit:
+            raise
         except Exception:
             import traceback, pygame as pg
             traceback.print_exc()
@@ -275,7 +281,7 @@ class Fighter(Player):
 
         # Spend points
         while self.points > 0:
-            choice = input('Enter the number: ').strip()
+            choice = dinput('Enter the number: ').strip()
 
             if not choice.isdigit():
                 dprint('Invalid choice. Exiting allocation.')
@@ -367,7 +373,7 @@ class Fighter(Player):
         else:
             dprint('ready?', .05)
             time.sleep(.75)
-            input()
+            dinput()
             hit_value = attack_timing_window(enemy, self)
             if self.mercy == 3:
                 hit_value -= 200
@@ -440,7 +446,7 @@ class Fighter(Player):
             lorp = ['learn', 'replace', 'nope'] # lorp: Learn or Replace
             for i in range(3):
                 print(f'{i + 1}: {lorp[i]}')
-            ans = input()
+            ans = dinput()
             if ans in ['0', '1', 'l', 'L', 'Learn', 'learn','LEARN']: # if learn new
                 self.add_skill(learnables)
             elif ans in ['2', 'r', 'R', 'replace', 'Replace', 'repl', 'Repl','REPLACE','REPL']: # if replace known

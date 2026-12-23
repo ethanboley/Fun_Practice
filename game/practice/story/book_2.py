@@ -17,9 +17,45 @@ class BookTwo:
         self.battle = Battle(self.player,self.xp_thresholds)
         self.all_loot = init_items()
         self.all_allies = init_allies()
-    
+        self._active_world = None
+        self._story_wave = 1
+
+    def _story_battle_hook(self, mon_list, dialog=None, collective=False,
+                           surprise=False, boss_dialog=None):
+        wave = self._story_wave
+        self._story_wave += 1
+        world = self._active_world
+        hub = getattr(world, 'hub_map', None)
+        ui = get_ui()
+        if hub is not None and ui is not None and ui.is_ready():
+            return hub.run_story_encounter(
+                self.battle, self.player, world,
+                self.player.progress, wave, mon_list,
+                dialog=dialog, collective=collective,
+                surprise=surprise, boss_dialog=boss_dialog,
+            )
+        return False, None
+
     def run(self, player=None, world=None, xp_thresholds=None):
-        return self.play_story(player.progress)
+        p = player if player is not None else self.player
+        self.player = p
+        self.battle.active_player = p
+        self._active_world = world
+        self._story_wave = 1
+        prev_hook = self.battle.story_hook
+        self.battle.story_hook = self._story_battle_hook
+        ui = get_ui()
+        hub = getattr(world, 'hub_map', None)
+        prev_drawer = ui.viewport_drawer if (ui and ui.is_ready()) else None
+        if ui and ui.is_ready() and hub is not None and getattr(hub, '_custom_world', None):
+            ui.set_viewport_drawer(lambda scr, vp: hub.draw_story_backdrop(scr, vp, getattr(p, 'progress', None)))
+        try:
+            return self.play_story(p.progress)
+        finally:
+            self.battle.story_hook = prev_hook
+            self._active_world = None
+            if ui and ui.is_ready():
+                ui.set_viewport_drawer(prev_drawer)
 
     def play_story(self, progress):
         chapter_name = f'ch_{progress}'  # Create chapter function name string

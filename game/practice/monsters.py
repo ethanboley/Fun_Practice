@@ -9,6 +9,7 @@ drops = init_items()
 class Doctor:
     def __init__(self, name, hp, heal, xp, level, accuracy):
         self.name = name
+        self.maxhp = hp
         self.hp = hp
         self.heal = heal
         self.xp = xp
@@ -30,6 +31,7 @@ class Enemy:
     def __init__(self, name, malice, hp, atk, xp, level, accuracy, col, agi, defense, force, world, ac):
         self.name = name
         self.malice = malice
+        self.maxhp = hp
         self.hp = hp
         self.atk = atk
         self.xp = xp
@@ -291,7 +293,7 @@ class BossTest(Boss):
 
     def drop(self, player):
         dprint(f'loot the body?\n1: Yes\n2: No\n')
-        if input().lower().strip() in ['y','ye','yes','',' ','1','1:','q','\t','`','0','1: yes','yeah!','!','loot','l']:
+        if dinput().lower().strip() in ['y','ye','yes','',' ','1','1:','q','\t','`','0','1: yes','yeah!','!','loot','l']:
             print('You found:')
             loot = [drop for drop in drops if drop.name == 'onix stone'] 
             print(loot[0].name)
@@ -392,7 +394,7 @@ class Kosaur(Boss):
     
     def drop(self, player):
         dprint(f'loot the body?\n1: Yes\n2: No\n')
-        if input().lower().strip() in ['y','ye','yes','',' ','1','1:','q','\t','`','0','1: yes','yeah!','!','loot','l']:
+        if dinput().lower().strip() in ['y','ye','yes','',' ','1','1:','q','\t','`','0','1: yes','yeah!','!','loot','l']:
             print('You found:')
             loot = [drop for drop in drops if drop.name == 'onix stone'] 
             print(loot[0].name)

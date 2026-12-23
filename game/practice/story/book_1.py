@@ -17,9 +17,45 @@ class BookOne:
         self.battle = Battle(self.player,self.xp_thresholds)
         self.all_loot = init_items()
         self.all_allies = init_allies()
-    
+        self._active_world = None
+        self._story_wave = 1
+
+    def _story_battle_hook(self, mon_list, dialog=None, collective=False,
+                           surprise=False, boss_dialog=None):
+        wave = self._story_wave
+        self._story_wave += 1
+        world = self._active_world
+        hub = getattr(world, 'hub_map', None)
+        ui = get_ui()
+        if hub is not None and ui is not None and ui.is_ready():
+            return hub.run_story_encounter(
+                self.battle, self.player, world,
+                self.player.progress, wave, mon_list,
+                dialog=dialog, collective=collective,
+                surprise=surprise, boss_dialog=boss_dialog,
+            )
+        return False, None
+
     def run(self, player=None, world=None, xp_thresholds=None):
-        return self.play_story(player.progress)
+        p = player if player is not None else self.player
+        self.player = p
+        self.battle.active_player = p
+        self._active_world = world
+        self._story_wave = 1
+        prev_hook = self.battle.story_hook
+        self.battle.story_hook = self._story_battle_hook
+        ui = get_ui()
+        hub = getattr(world, 'hub_map', None)
+        prev_drawer = ui.viewport_drawer if (ui and ui.is_ready()) else None
+        if ui and ui.is_ready() and hub is not None and getattr(hub, '_custom_world', None):
+            ui.set_viewport_drawer(lambda scr, vp: hub.draw_story_backdrop(scr, vp, getattr(p, 'progress', None)))
+        try:
+            return self.play_story(p.progress)
+        finally:
+            self.battle.story_hook = prev_hook
+            self._active_world = None
+            if ui and ui.is_ready():
+                ui.set_viewport_drawer(prev_drawer)
 
     def play_story(self, progress):
         chapter_name = f"ch_{progress}"  # Create chapter function name string
@@ -133,7 +169,7 @@ class BookOne:
         dprint('"I know you might still be a little out of it but do you best!"')
     
     def zero_victory(self): # Robin marvels almost too much
-        input()
+        dinput()
         dprint('  .  .  .  ')
         time.sleep(.75)
         dprint(f'Wow {self.player.name}, why have you never fought like that')
@@ -689,7 +725,7 @@ Henry and Han's pricarious family situation. Han thanks you coarsely and you
 leave heading straight for the barracks. . . '''
         )
 
-        input()
+        dinput()
         dprint(
             f'''
 Upon arriving near the main office of the captain, you hear raised voices. 
@@ -1329,7 +1365,7 @@ and leaving no alternative to a fight.
         )
         dprint('Enemies move in to attack!')
         print('Round 1, FIGHT!')
-        input('1: attack\n2: special\n3: item\n4: run\n5: auto/controlled\n')
+        dinput('1: attack\n2: special\n3: item\n4: run\n5: auto/controlled\n')
         dprint(
             f'''
 Before anything can happen, Electo blasts a hole in the surrounding kobolds with 
@@ -3044,7 +3080,7 @@ you make known your discomfort either way. Sure enough, the goblins just laugh
 at what they hear to be simply worried jibberish before cutting the line. . . 
 '''
         )
-        input()
+        dinput()
 
     def twenty_one_encounter0(self): # A very strategic battle
         dprint(
@@ -3609,7 +3645,7 @@ you. You take two deep breaths and, as lightly and minimally as possible, tap
 the surface.
 '''
         )
-        input()
+        dinput()
         dprint(
             f'''
 Everything goes dark. Tangibly thick smoke swirls around you. You jerk your arm
@@ -3782,7 +3818,7 @@ could see stars and the cresent moon above you.
 With those thoughts you drifted off to sleep. . .
 '''
         )
-        input()
+        dinput()
         dprint(
             '''
 *crash*
@@ -5037,7 +5073,7 @@ barracks. If he was there he could reunite with Robin and warn the Captain in
 one trip. The barracks were also a bit closer to the south gate than home was. 
 '''
         )
-        input()
+        dinput()
         dprint(
             f'''
 The town looked very different from the time you left. All sorts of new
@@ -5085,7 +5121,7 @@ With a sting you realize that you had gone out to reunite a family, and in the
 process torn one appart.
 '''
         )
-        input()
+        dinput()
         dprint(
             f'''
 It was a long time before you were able to calm down and sit up. The excitement
@@ -5156,7 +5192,7 @@ You felt a new strength emerge within you. You look the Captain in the eyes and
 you both nod.
 '''
         )
-        input()
+        dinput()
         dprint(
             f'''
 With new found motivation within you and once again, that urgency coming back
@@ -5371,7 +5407,7 @@ There was a bit of a longer pause.
 his face.
 '''
         )
-        input()
+        dinput()
         dprint(
             f'''
 The vent led to a point just outside the wall where most of the main group,
@@ -5423,7 +5459,7 @@ surprise and joy of the people of Greentown.
 "And only a few days after that, you got back!"
 '''
         )
-        input()
+        dinput()
         dprint(
             f'''
 You explained your side of the story to Robin as you both finished your
@@ -6261,7 +6297,7 @@ suspected, they were not there. The attacking kobolds were following through
 with their plans to use the children as shields in their siege of Greentown.
 '''
         )
-        input()
+        dinput()
         dprint( # kobold spying
             f'''
 Soon you were again outside under the blazing afternoon desert sun. The heat
@@ -6297,7 +6333,7 @@ presented itself. The biggest risk to a counter efforts had been eliminated
 with the absence of human hostages.
 '''
         , .0405)
-        input()
+        dinput()
         dprint( # Turning the kobold army
             f'''
 At this point there were a lot of different ways to turn the army, each as
@@ -6357,7 +6393,7 @@ Another minute of silence later, you all shared a laugh. Phase one of the plan
 had worked.
 '''
         , .041)
-        input()
+        dinput()
         dprint( # turning the kobold army pt 2
             f'''
 The rest of that day passed with a feeling of triumphant smugness as you
@@ -6376,7 +6412,7 @@ them paranoid. As the morning rose again you took you chance to sleep for a few
 hours before the beginning of phase two which would happen soon.
 '''
         , .041)
-        input()
+        dinput()
         dprint( # turning the kobold army pt 3
             f'''
 Right on time, Ford woke you and the others from his watch. On the horrizon,
@@ -6408,7 +6444,7 @@ and negotiations ended pretty soon after. Last thing he told me was that he
 would report and come back with his leader's reply."
 '''
         , .0415)
-        input()
+        dinput()
         dprint( # turning the kobold army pt 4
             f'''
 It took a while, nearly four hours, but finally the messenger reapeared, this
@@ -6456,7 +6492,7 @@ retreat. The kobolds army had been turned without a single drop of human blood
 spilt.
 '''
         , .042)
-        input()
+        dinput()
         dprint( # thirty two victory 0
             f'''
 Broken weapons, discarded supplies, and hastily abandoned tents and carts
@@ -6483,7 +6519,7 @@ for heading south in the first place, so I figured that'd make your day even
 better. . . if at all possible!"
 '''
         , .043)
-        input()
+        dinput()
         dprint( # thirty two victory 0 pt 2
             f'''
 Over all, it was a cheerfull and triumphant journey back, better especially
@@ -6511,7 +6547,7 @@ time spent together was more joyful, fulilling and comfortable, than the most
 expensive party ever. 
 '''
         , .044)
-        input()
+        dinput()
         dprint( # adventure transition
             '''
 Another few days passed while the town concluded the last reparations from the
@@ -6577,7 +6613,7 @@ general apearance quite well.
 with the captain?"
 '''
         , .0465)
-        input()
+        dinput()
         dprint( # adventure transition pt 2
             f'''
 It was decided.
@@ -6600,7 +6636,7 @@ stronger.
 Whatever lay beyond the horizon, you were more than prepared.
 '''
         , .0485)
-        input()
+        dinput()
         dprint('. . . . . . . . . ', .1) # lore (a look into the dark side)
         dprint(
             f'''
@@ -6647,7 +6683,7 @@ There was another ear splitting crack, another flash and there was silence once
 again.
 '''
         , .05)
-        input()
+        dinput()
         dprint( # lore (a look into the dark side) pt 2
             f'''
 A few moment's passed and an new light appeared, faint and blue but just
@@ -6687,5 +6723,5 @@ same moments, an impossible distance away, the young hero {self.player.name} set
 bed awaiting a morning departure on {self.player.grammer['altposs']} next great adventure.
 '''
         , .051)
-        input() # the end.
+        dinput() # the end.
 

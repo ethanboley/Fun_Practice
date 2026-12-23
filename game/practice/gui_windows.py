@@ -13,6 +13,7 @@ except ImportError:
     wg = None
 
 from actions import damage_calculator, dprint
+from game_ui import get_ui
 from monsters import init_doctors
 
 
@@ -139,7 +140,15 @@ def focus_pygame_window(pg_hwnd):
         pass
 
 def refocus_terminal(terminal_hwnd):
-    """Restore focus to the Windows console window and cleanly close the Pygame display."""
+    """Restore focus to the persistent GameWindow (or console fallback)."""
+    from game_ui import get_ui
+    ui = get_ui()
+    if ui is not None:
+        _FONT_CACHE.clear()
+        ui.ensure_display()
+        ui.present(force=True)
+        return
+
     flush_terminal_input()
     _FONT_CACHE.clear()
     if terminal_hwnd:
@@ -161,6 +170,65 @@ def refocus_terminal(terminal_hwnd):
         pg.display.quit()
     except Exception:
         pass
+
+
+class EmbeddedPanelHost:
+    """Hosts a panel surface inside GameWindow.viewport_rect (or standalone fallback)."""
+
+    def __init__(self, width: int, height: int, caption: str):
+        self.ui = get_ui()
+        self.gui = bool(self.ui and self.ui.is_ready())
+        self.size = (width, height)
+        self.dst_rect = pg.Rect(0, 0, width, height)
+        if self.gui:
+            self.surface = pg.Surface(self.size)
+            self.ui.set_viewport_drawer(self._draw_into_viewport)
+            self.clock = self.ui.clock
+            pg.event.clear()
+        else:
+            flush_terminal_input()
+            ensure_pygame()
+            self.terminal_hwnd = get_terminal_hwnd()
+            self.surface = pg.display.set_mode(self.size)
+            pg.display.set_caption(caption)
+            pg.event.clear()
+            focus_pygame_window(pg.display.get_wm_info()['window'])
+            self.clock = pg.time.Clock()
+
+    def _draw_into_viewport(self, screen: pg.Surface, vp: pg.Rect) -> None:
+        self.dst_rect = self.ui.fit_rect(*self.size, vp.inflate(-8, -8))
+        scaled = pg.transform.smoothscale(self.surface, self.dst_rect.size)
+        screen.blit(scaled, self.dst_rect)
+
+    def mouse_pos(self) -> tuple[int, int]:
+        pos = pg.mouse.get_pos()
+        return self.ui.map_point(pos, self.dst_rect, self.size) if self.gui else pos
+
+    def events(self) -> list[pg.event.Event]:
+        if not self.gui:
+            return pg.event.get()
+        mapped = []
+        for ev in self.ui.poll_events():
+            if hasattr(ev, 'pos'):
+                d = ev.__dict__.copy()
+                d['pos'] = self.ui.map_point(ev.pos, self.dst_rect, self.size)
+                mapped.append(pg.event.Event(ev.type, d))
+            else:
+                mapped.append(ev)
+        return mapped
+
+    def flip(self) -> None:
+        if self.gui:
+            self.ui.present(force=True)
+        else:
+            pg.display.flip()
+
+    def close(self) -> None:
+        if self.gui:
+            self.ui.set_viewport_drawer(None)
+            self.ui.present(force=True)
+        else:
+            refocus_terminal(self.terminal_hwnd)
 
 
 # ---------------------------------------------------------------------------
@@ -230,12 +298,8 @@ def run_point_allocation_gui(player):
     - Big remaining points box above the options.
     - Clickable or keyboard navigable (Left/Right to select, Up/Down for +/-).
     - Prevents altering previously allocated points (cannot reduce below 0 added).
-    - Refocuses the terminal window upon completion.
+    - Draws directly into the persistent GameWindow viewport when active.
     """
-    flush_terminal_input()
-    ensure_pygame()
-    terminal_hwnd = get_terminal_hwnd()
-
     # Add points earned this level
     points_gained = 5 + (player.level // 10)
     player.points += points_gained
@@ -268,16 +332,12 @@ def run_point_allocation_gui(player):
 
     win_width = 960
     win_height = 560
-    window = pg.display.set_mode((win_width, win_height))
-    pg.display.set_caption(f"LEVEL UP! Point Allocation - {player.name} (Level {player.level})")
-
-    # Clear any residual keystrokes (such as Enter used to skip fireworks/text)
-    pg.event.clear()
-
-    pg_hwnd = pg.display.get_wm_info()['window']
-    focus_pygame_window(pg_hwnd)
-
-    clock = pg.time.Clock()
+    host = EmbeddedPanelHost(
+        win_width, win_height,
+        f"LEVEL UP! Point Allocation - {player.name} (Level {player.level})",
+    )
+    window = host.surface
+    clock = host.clock
     selected_stat_idx = 0  # 0 to 5 for keyboard navigation
     running = True
     start_time = time.time()
@@ -431,7 +491,7 @@ def run_point_allocation_gui(player):
         hint_str = "Mouse or [Left/Right] Select Stat   [Up/Down/Enter] Add/Sub Point   [C / Click Confirm] Save   [R] Reset"
         window.blit(safe_render(hint_font, hint_str, True, COLOR_TEXT_MUTED), (30, win_height - 35))
 
-        pg.display.flip()
+        host.flip()
 
     # Pre-render the first frame immediately so window never shows blank/black
     col_width = 135
@@ -452,105 +512,104 @@ def run_point_allocation_gui(player):
     ]
     init_confirm = Button((win_width // 2 - 190, win_height - 65, 230, 44), "Confirm Allocation", bg_color=COLOR_BTN_ACTION, font_size=18, bold=True)
     init_reset = Button((win_width // 2 + 55, win_height - 65, 135, 44), "Reset", bg_color=COLOR_BTN_DEFAULT, font_size=16)
-    draw_screen(init_plus, init_minus, init_confirm, init_reset)
+    try:
+        draw_screen(init_plus, init_minus, init_confirm, init_reset)
 
-    while running:
-        mouse_pos = pg.mouse.get_pos()
-        elapsed = time.time() - start_time
+        while running:
+            mouse_pos = host.mouse_pos()
+            elapsed = time.time() - start_time
 
-        buttons = []
-        stat_plus_btns = []
-        stat_minus_btns = []
+            buttons = []
+            stat_plus_btns = []
+            stat_minus_btns = []
 
-        for i, key in enumerate(stat_keys):
-            cx = start_x + i * (col_width + col_spacing)
-            plus_btn = Button(
-                rect=(cx + (col_width - 64) // 2, card_y + 115, 64, 34),
-                text="+",
-                callback=lambda idx=i: increment_stat(idx),
-                bg_color=COLOR_BTN_PLUS,
-                hover_color=COLOR_BTN_PLUS_HOVER,
-                font_size=20,
-                bold=True,
-                enabled=(remaining_points > 0)
+            for i, key in enumerate(stat_keys):
+                cx = start_x + i * (col_width + col_spacing)
+                plus_btn = Button(
+                    rect=(cx + (col_width - 64) // 2, card_y + 115, 64, 34),
+                    text="+",
+                    callback=lambda idx=i: increment_stat(idx),
+                    bg_color=COLOR_BTN_PLUS,
+                    hover_color=COLOR_BTN_PLUS_HOVER,
+                    font_size=20,
+                    bold=True,
+                    enabled=(remaining_points > 0)
+                )
+                minus_btn = Button(
+                    rect=(cx + (col_width - 64) // 2, card_y + 205, 64, 34),
+                    text="-",
+                    callback=lambda idx=i: decrement_stat(idx),
+                    bg_color=COLOR_BTN_MINUS,
+                    hover_color=COLOR_BTN_MINUS_HOVER,
+                    font_size=20,
+                    bold=True,
+                    enabled=(session_allocated[key] > 0)
+                )
+                stat_plus_btns.append(plus_btn)
+                stat_minus_btns.append(minus_btn)
+                buttons.extend([plus_btn, minus_btn])
+
+            confirm_btn = Button(
+                rect=(win_width // 2 - 190, win_height - 65, 230, 44),
+                text="Confirm Allocation",
+                callback=None,
+                bg_color=COLOR_BTN_ACTION,
+                hover_color=COLOR_BTN_ACTION_HOVER,
+                font_size=18,
+                bold=True
             )
-            minus_btn = Button(
-                rect=(cx + (col_width - 64) // 2, card_y + 205, 64, 34),
-                text="-",
-                callback=lambda idx=i: decrement_stat(idx),
-                bg_color=COLOR_BTN_MINUS,
-                hover_color=COLOR_BTN_MINUS_HOVER,
-                font_size=20,
-                bold=True,
-                enabled=(session_allocated[key] > 0)
+            reset_btn = Button(
+                rect=(win_width // 2 + 55, win_height - 65, 135, 44),
+                text="Reset",
+                callback=reset_allocations,
+                bg_color=COLOR_BTN_DEFAULT,
+                hover_color=COLOR_BTN_HOVER,
+                font_size=16
             )
-            stat_plus_btns.append(plus_btn)
-            stat_minus_btns.append(minus_btn)
-            buttons.extend([plus_btn, minus_btn])
+            buttons.extend([confirm_btn, reset_btn])
 
-        confirm_btn = Button(
-            rect=(win_width // 2 - 190, win_height - 65, 230, 44),
-            text="Confirm Allocation",
-            callback=None,
-            bg_color=COLOR_BTN_ACTION,
-            hover_color=COLOR_BTN_ACTION_HOVER,
-            font_size=18,
-            bold=True
-        )
-        reset_btn = Button(
-            rect=(win_width // 2 + 55, win_height - 65, 135, 44),
-            text="Reset",
-            callback=reset_allocations,
-            bg_color=COLOR_BTN_DEFAULT,
-            hover_color=COLOR_BTN_HOVER,
-            font_size=16
-        )
-        buttons.extend([confirm_btn, reset_btn])
+            # Always draw screen before processing events so frame is visible immediately
+            draw_screen(stat_plus_btns, stat_minus_btns, confirm_btn, reset_btn)
+            clock.tick(60)
 
-        # Always draw screen before processing events so frame is visible immediately
-        draw_screen(stat_plus_btns, stat_minus_btns, confirm_btn, reset_btn)
-        clock.tick(60)
-
-        for event in pg.event.get():
-            if event.type == pg.QUIT:
-                running = False
-                break
-
-            elif event.type == pg.KEYDOWN:
-                # 0.4s debounce: ignore immediate keystrokes from skipping fireworks
-                if elapsed < 0.4 and event.key in [pg.K_RETURN, pg.K_ESCAPE, pg.K_SPACE]:
-                    continue
-
-                if event.key == pg.K_LEFT:
-                    selected_stat_idx = (selected_stat_idx - 1) % len(stat_keys)
-                elif event.key == pg.K_RIGHT:
-                    selected_stat_idx = (selected_stat_idx + 1) % len(stat_keys)
-                elif event.key in [pg.K_UP, pg.K_KP_PLUS, pg.K_PLUS, pg.K_EQUALS, pg.K_RETURN, pg.K_SPACE]:
-                    # Enter, Space, Up, or Plus all increment the currently selected stat
-                    increment_stat(selected_stat_idx)
-                elif event.key in [pg.K_DOWN, pg.K_KP_MINUS, pg.K_MINUS]:
-                    decrement_stat(selected_stat_idx)
-                elif event.key == pg.K_r:
-                    reset_allocations()
-                elif event.key == pg.K_c:
-                    running = False
-                    break
-                elif event.key == pg.K_ESCAPE:
+            for event in host.events():
+                if event.type == pg.QUIT:
                     running = False
                     break
 
-            # Handle mouse clicks
-            for btn in buttons:
-                if btn.handle_event(event, mouse_pos):
-                    if btn is confirm_btn:
+                elif event.type == pg.KEYDOWN:
+                    # 0.4s debounce: ignore immediate keystrokes from skipping fireworks
+                    if elapsed < 0.4 and event.key in [pg.K_RETURN, pg.K_ESCAPE, pg.K_SPACE]:
+                        continue
+
+                    if event.key == pg.K_LEFT:
+                        selected_stat_idx = (selected_stat_idx - 1) % len(stat_keys)
+                    elif event.key == pg.K_RIGHT:
+                        selected_stat_idx = (selected_stat_idx + 1) % len(stat_keys)
+                    elif event.key in [pg.K_UP, pg.K_KP_PLUS, pg.K_PLUS, pg.K_EQUALS, pg.K_RETURN, pg.K_SPACE]:
+                        increment_stat(selected_stat_idx)
+                    elif event.key in [pg.K_DOWN, pg.K_KP_MINUS, pg.K_MINUS]:
+                        decrement_stat(selected_stat_idx)
+                    elif event.key == pg.K_r:
+                        reset_allocations()
+                    elif event.key == pg.K_c:
+                        running = False
+                        break
+                    elif event.key == pg.K_ESCAPE:
                         running = False
                         break
 
-        if not running:
-            break
+                # Handle mouse clicks
+                for btn in buttons:
+                    if btn.handle_event(event, mouse_pos):
+                        if btn is confirm_btn:
+                            running = False
+                            break
 
-    # Clean up and refocus terminal
-    refocus_terminal(terminal_hwnd)
+            if not running:
+                break
+    finally:
+        host.close()
 
     # Save remaining points to player
     player.points = remaining_points
@@ -578,30 +637,17 @@ def run_point_allocation_gui(player):
 # ---------------------------------------------------------------------------
 def run_hospital_gui(hospital, player, world=None, xp_thresholds=None):
     """
-    Opens an interactive Pygame UI for Greentown Hospital.
-    Features:
-    - Tab 1: Doctor Clinic (Professional doctor examination and healing).
-    - Tab 2: Superhealing Booth (Experimental potioneer treatments).
-    - Tab 3: Patient Status (Detailed player stats, skills, inventory).
-    - Tab 4: Specialized Ward (Placeholder for future medical features).
-    - Leave Hospital button / Escape.
-    - Clickable and keyboard navigable.
-    - Concise dealing summary logged to terminal upon exit.
+    Opens an interactive Pygame UI for Greentown Hospital inside the
+    persistent GameWindow viewport (with standalone fallback).
     """
-    flush_terminal_input()
-    ensure_pygame()
-    terminal_hwnd = get_terminal_hwnd()
-
     win_width = 960
     win_height = 620
-    window = pg.display.set_mode((win_width, win_height))
-    pg.display.set_caption(f"{hospital.name.title()} - Medical Facility (Class {hospital.quality})")
-
-    pg.event.clear()
-    pg_hwnd = pg.display.get_wm_info()['window']
-    focus_pygame_window(pg_hwnd)
-
-    clock = pg.time.Clock()
+    host = EmbeddedPanelHost(
+        win_width, win_height,
+        f"{hospital.name.title()} - Medical Facility (Class {hospital.quality})",
+    )
+    window = host.surface
+    clock = host.clock
     running = True
     start_time = time.time()
 
@@ -690,269 +736,269 @@ def run_hospital_gui(hospital, player, world=None, xp_thresholds=None):
             player.hp = max(1, player.hp - 1)
             add_log("Ouch! The potioneer flung a stray potion bottle for 1 damage!")
 
-    while running:
-        mouse_pos = pg.mouse.get_pos()
-        current_tab = state['tab']
-        elapsed = time.time() - start_time
+    try:
+        while running:
+            mouse_pos = host.mouse_pos()
+            current_tab = state['tab']
+            elapsed = time.time() - start_time
 
-        buttons = []
+            buttons = []
 
-        # Tab buttons
-        tab_w = 170
-        for i, tab_title in enumerate(tabs):
-            t_btn = Button(
-                rect=(30 + i * (tab_w + 10), 80, tab_w, 38),
-                text=tab_title,
-                callback=lambda idx=i: state.update(tab=idx),
-                bg_color=COLOR_BTN_TAB_ACTIVE if i == current_tab else COLOR_BTN_TAB,
-                hover_color=COLOR_BTN_HOVER,
+            # Tab buttons
+            tab_w = 170
+            for i, tab_title in enumerate(tabs):
+                t_btn = Button(
+                    rect=(30 + i * (tab_w + 10), 80, tab_w, 38),
+                    text=tab_title,
+                    callback=lambda idx=i: state.update(tab=idx),
+                    bg_color=COLOR_BTN_TAB_ACTIVE if i == current_tab else COLOR_BTN_TAB,
+                    hover_color=COLOR_BTN_HOVER,
+                    font_size=15,
+                    bold=(i == current_tab)
+                )
+                buttons.append(t_btn)
+
+            # Leave button
+            leave_btn = Button(
+                rect=(win_width - 160, 80, 130, 38),
+                text="Leave Hospital",
+                callback=None,
+                bg_color=COLOR_BTN_MINUS,
+                hover_color=COLOR_BTN_MINUS_HOVER,
                 font_size=15,
-                bold=(i == current_tab)
+                bold=True
             )
-            buttons.append(t_btn)
+            buttons.append(leave_btn)
 
-        # Leave button
-        leave_btn = Button(
-            rect=(win_width - 160, 80, 130, 38),
-            text="Leave Hospital",
-            callback=None,
-            bg_color=COLOR_BTN_MINUS,
-            hover_color=COLOR_BTN_MINUS_HOVER,
-            font_size=15,
-            bold=True
-        )
-        buttons.append(leave_btn)
+            # Action buttons inside active tab
+            clinic_cost = 1 + hospital.quality + (player.level // 3)
+            super_cost = 5 + (hospital.quality // 2)
 
-        # Action buttons inside active tab
-        clinic_cost = 1 + hospital.quality + (player.level // 3)
-        super_cost = 5 + (hospital.quality // 2)
+            treat_btn = None
+            potion_btn = None
 
-        treat_btn = None
-        potion_btn = None
+            if current_tab == 0:
+                treat_btn = Button(
+                    rect=(360, 240, 240, 48),
+                    text=f"Receive Treatment ({clinic_cost} Col)",
+                    callback=do_doctor_healing,
+                    bg_color=COLOR_BTN_ACTION,
+                    hover_color=COLOR_BTN_ACTION_HOVER,
+                    font_size=16,
+                    bold=True,
+                    enabled=(player.col >= clinic_cost and player.hp < player.maxhp and player.level < 85)
+                )
+                buttons.append(treat_btn)
 
-        if current_tab == 0:
-            treat_btn = Button(
-                rect=(360, 240, 240, 48),
-                text=f"Receive Treatment ({clinic_cost} Col)",
-                callback=do_doctor_healing,
-                bg_color=COLOR_BTN_ACTION,
-                hover_color=COLOR_BTN_ACTION_HOVER,
-                font_size=16,
-                bold=True,
-                enabled=(player.col >= clinic_cost and player.hp < player.maxhp and player.level < 85)
-            )
-            buttons.append(treat_btn)
+            elif current_tab == 1:
+                potion_btn = Button(
+                    rect=(360, 240, 240, 48),
+                    text=f"Drink Potion ({super_cost} Col)",
+                    callback=do_superheal,
+                    bg_color=COLOR_BTN_PLUS,
+                    hover_color=COLOR_BTN_PLUS_HOVER,
+                    font_size=16,
+                    bold=True,
+                    enabled=(player.col >= super_cost)
+                )
+                buttons.append(potion_btn)
 
-        elif current_tab == 1:
-            potion_btn = Button(
-                rect=(360, 240, 240, 48),
-                text=f"Drink Potion ({super_cost} Col)",
-                callback=do_superheal,
-                bg_color=COLOR_BTN_PLUS,
-                hover_color=COLOR_BTN_PLUS_HOVER,
-                font_size=16,
-                bold=True,
-                enabled=(player.col >= super_cost)
-            )
-            buttons.append(potion_btn)
-
-        for event in pg.event.get():
-            if event.type == pg.QUIT:
-                running = False
-                break
-            elif event.type == pg.KEYDOWN:
-                if elapsed < 0.25 and event.key in [pg.K_ESCAPE, pg.K_RETURN]:
-                    continue
-                if event.key == pg.K_ESCAPE:
+            for event in host.events():
+                if event.type == pg.QUIT:
                     running = False
                     break
-                elif event.key == pg.K_1:
-                    state['tab'] = 0
-                elif event.key == pg.K_2:
-                    state['tab'] = 1
-                elif event.key == pg.K_3:
-                    state['tab'] = 2
-                elif event.key == pg.K_4:
-                    state['tab'] = 3
-                elif event.key == pg.K_LEFT:
-                    state['tab'] = (state['tab'] - 1) % len(tabs)
-                elif event.key == pg.K_RIGHT:
-                    state['tab'] = (state['tab'] + 1) % len(tabs)
-                elif event.key == pg.K_RETURN:
-                    if current_tab == 0 and treat_btn and treat_btn.enabled:
-                        do_doctor_healing()
-                    elif current_tab == 1 and potion_btn and potion_btn.enabled:
-                        do_superheal()
-
-            for i, b in enumerate(buttons):
-                if b.handle_event(event, mouse_pos):
-                    if b is leave_btn:
+                elif event.type == pg.KEYDOWN:
+                    if elapsed < 0.25 and event.key in [pg.K_ESCAPE, pg.K_RETURN]:
+                        continue
+                    if event.key == pg.K_ESCAPE:
                         running = False
                         break
-                    elif i < len(tabs):
-                        state['tab'] = i
+                    elif event.key == pg.K_1:
+                        state['tab'] = 0
+                    elif event.key == pg.K_2:
+                        state['tab'] = 1
+                    elif event.key == pg.K_3:
+                        state['tab'] = 2
+                    elif event.key == pg.K_4:
+                        state['tab'] = 3
+                    elif event.key == pg.K_LEFT:
+                        state['tab'] = (state['tab'] - 1) % len(tabs)
+                    elif event.key == pg.K_RIGHT:
+                        state['tab'] = (state['tab'] + 1) % len(tabs)
+                    elif event.key == pg.K_RETURN:
+                        if current_tab == 0 and treat_btn and treat_btn.enabled:
+                            do_doctor_healing()
+                        elif current_tab == 1 and potion_btn and potion_btn.enabled:
+                            do_superheal()
 
-        if not running:
-            break
+                for i, b in enumerate(buttons):
+                    if b.handle_event(event, mouse_pos):
+                        if b is leave_btn:
+                            running = False
+                            break
+                        elif i < len(tabs):
+                            state['tab'] = i
 
-        # Render UI
-        window.fill(COLOR_BG)
+            if not running:
+                break
 
-        # Top Header Banner
-        header_rect = pg.Rect(0, 0, win_width, 70)
-        pg.draw.rect(window, COLOR_HEADER_BG, header_rect)
-        pg.draw.line(window, COLOR_PANEL_BORDER, (0, 70), (win_width, 70), 1)
+            # Render UI
+            window.fill(COLOR_BG)
 
-        title_font = get_font(22, bold=True)
-        window.blit(safe_render(title_font, hospital.name.title(), True, COLOR_TEXT_MAIN), (30, 12))
+            # Top Header Banner
+            header_rect = pg.Rect(0, 0, win_width, 70)
+            pg.draw.rect(window, COLOR_HEADER_BG, header_rect)
+            pg.draw.line(window, COLOR_PANEL_BORDER, (0, 70), (win_width, 70), 1)
 
-        sub_font = get_font(14)
-        window.blit(safe_render(sub_font, f"Medical Facility  *  Class {hospital.quality}", True, COLOR_TEXT_MUTED), (32, 40))
+            title_font = get_font(22, bold=True)
+            window.blit(safe_render(title_font, hospital.name.title(), True, COLOR_TEXT_MAIN), (30, 12))
 
-        # Header Status: Health Bar & Col
-        status_x = win_width - 440
-        hp_pct = max(0.0, min(1.0, player.hp / max(1, player.maxhp)))
+            sub_font = get_font(14)
+            window.blit(safe_render(sub_font, f"Medical Facility  *  Class {hospital.quality}", True, COLOR_TEXT_MUTED), (32, 40))
 
-        bar_rect = pg.Rect(status_x, 22, 180, 24)
-        pg.draw.rect(window, (45, 20, 20), bar_rect, border_radius=4)
-        fill_w = int(180 * hp_pct)
-        if fill_w > 0:
-            pg.draw.rect(window, COLOR_TEXT_GREEN, (status_x, 22, fill_w, 24), border_radius=4)
-        pg.draw.rect(window, COLOR_PANEL_BORDER, bar_rect, width=1, border_radius=4)
+            # Header Status: Health Bar & Col
+            status_x = win_width - 440
+            hp_pct = max(0.0, min(1.0, player.hp / max(1, player.maxhp)))
 
-        hp_txt = safe_render(sub_font, f"HP: {player.hp}/{player.maxhp}", True, COLOR_TEXT_MAIN)
-        window.blit(hp_txt, hp_txt.get_rect(center=bar_rect.center))
+            bar_rect = pg.Rect(status_x, 22, 180, 24)
+            pg.draw.rect(window, (45, 20, 20), bar_rect, border_radius=4)
+            fill_w = int(180 * hp_pct)
+            if fill_w > 0:
+                pg.draw.rect(window, COLOR_TEXT_GREEN, (status_x, 22, fill_w, 24), border_radius=4)
+            pg.draw.rect(window, COLOR_PANEL_BORDER, bar_rect, width=1, border_radius=4)
 
-        col_txt = safe_render(get_font(17, bold=True), f"{player.col} Col", True, COLOR_TEXT_GOLD)
-        window.blit(col_txt, (win_width - 230, 24))
+            hp_txt = safe_render(sub_font, f"HP: {player.hp}/{player.maxhp}", True, COLOR_TEXT_MAIN)
+            window.blit(hp_txt, hp_txt.get_rect(center=bar_rect.center))
 
-        # Draw Tab Buttons
-        for b in buttons:
-            b.draw(window)
+            col_txt = safe_render(get_font(17, bold=True), f"{player.col} Col", True, COLOR_TEXT_GOLD)
+            window.blit(col_txt, (win_width - 230, 24))
 
-        # Content Area Panel
-        content_rect = pg.Rect(30, 130, win_width - 60, 310)
-        pg.draw.rect(window, COLOR_PANEL, content_rect, border_radius=8)
-        pg.draw.rect(window, COLOR_PANEL_BORDER, content_rect, width=1, border_radius=8)
+            # Draw Tab Buttons
+            for b in buttons:
+                b.draw(window)
 
-        # TAB 0: Doctor Clinic
-        if current_tab == 0:
-            h_font = get_font(19, bold=True)
-            body_font = get_font(15)
+            # Content Area Panel
+            content_rect = pg.Rect(30, 130, win_width - 60, 310)
+            pg.draw.rect(window, COLOR_PANEL, content_rect, border_radius=8)
+            pg.draw.rect(window, COLOR_PANEL_BORDER, content_rect, width=1, border_radius=8)
 
-            window.blit(safe_render(h_font, "General Treatment Clinic", True, COLOR_TEXT_MAIN), (50, 150))
-            desc1 = "Our trained physicians will examine and treat your wounds until you are fully restored."
-            desc2 = f"Service fee: {clinic_cost} Col (scaled with facility class and player level)."
-            window.blit(safe_render(body_font, desc1, True, COLOR_TEXT_MUTED), (50, 182))
-            window.blit(safe_render(body_font, desc2, True, COLOR_TEXT_GOLD), (50, 206))
+            # TAB 0: Doctor Clinic
+            if current_tab == 0:
+                h_font = get_font(19, bold=True)
+                body_font = get_font(15)
 
-            if treat_btn:
-                treat_btn.draw(window)
+                window.blit(safe_render(h_font, "General Treatment Clinic", True, COLOR_TEXT_MAIN), (50, 150))
+                desc1 = "Our trained physicians will examine and treat your wounds until you are fully restored."
+                desc2 = f"Service fee: {clinic_cost} Col (scaled with facility class and player level)."
+                window.blit(safe_render(body_font, desc1, True, COLOR_TEXT_MUTED), (50, 182))
+                window.blit(safe_render(body_font, desc2, True, COLOR_TEXT_GOLD), (50, 206))
 
-            status_note = ""
-            if player.hp >= player.maxhp:
-                status_note = "Your health is completely full. No treatment needed!"
-            elif player.col < clinic_cost:
-                status_note = f"Insufficient funds to cover doctor consultation ({clinic_cost} col required)."
-            elif player.level >= 85:
-                status_note = "Your legendary battle prowess intimidates the medical staff!"
+                if treat_btn:
+                    treat_btn.draw(window)
 
-            if status_note:
-                note_surf = safe_render(body_font, status_note, True, COLOR_TEXT_RED)
-                window.blit(note_surf, (content_rect.centerx - note_surf.get_width() // 2, 310))
+                status_note = ""
+                if player.hp >= player.maxhp:
+                    status_note = "Your health is completely full. No treatment needed!"
+                elif player.col < clinic_cost:
+                    status_note = f"Insufficient funds to cover doctor consultation ({clinic_cost} col required)."
+                elif player.level >= 85:
+                    status_note = "Your legendary battle prowess intimidates the medical staff!"
 
-        # TAB 1: Superheal Booth
-        elif current_tab == 1:
-            h_font = get_font(19, bold=True)
-            body_font = get_font(15)
+                if status_note:
+                    note_surf = safe_render(body_font, status_note, True, COLOR_TEXT_RED)
+                    window.blit(note_surf, (content_rect.centerx - note_surf.get_width() // 2, 310))
 
-            window.blit(safe_render(h_font, "Experimental Superheal Booth", True, COLOR_TEXT_MAIN), (50, 150))
-            desc1 = "Fast and volatile potion therapy administered directly by eccentric potioneers."
-            desc2 = f"Potion cost: {super_cost} Col. Highly potent, but unpredictable results may occur!"
-            window.blit(safe_render(body_font, desc1, True, COLOR_TEXT_MUTED), (50, 182))
-            window.blit(safe_render(body_font, desc2, True, COLOR_TEXT_GOLD), (50, 206))
+            # TAB 1: Superheal Booth
+            elif current_tab == 1:
+                h_font = get_font(19, bold=True)
+                body_font = get_font(15)
 
-            if potion_btn:
-                potion_btn.draw(window)
+                window.blit(safe_render(h_font, "Experimental Superheal Booth", True, COLOR_TEXT_MAIN), (50, 150))
+                desc1 = "Fast and volatile potion therapy administered directly by eccentric potioneers."
+                desc2 = f"Potion cost: {super_cost} Col. Highly potent, but unpredictable results may occur!"
+                window.blit(safe_render(body_font, desc1, True, COLOR_TEXT_MUTED), (50, 182))
+                window.blit(safe_render(body_font, desc2, True, COLOR_TEXT_GOLD), (50, 206))
 
-        # TAB 2: Patient Status
-        elif current_tab == 2:
-            h_font = get_font(18, bold=True)
-            stat_f = get_font(14)
-            window.blit(safe_render(h_font, f"Medical Record: {player.name}", True, COLOR_TEXT_MAIN), (50, 145))
+                if potion_btn:
+                    potion_btn.draw(window)
 
-            next_xp = xp_thresholds[player.level] if (xp_thresholds and player.level in xp_thresholds) else "N/A"
-            stats_left = [
-                f"Level: {player.level}",
-                f"Experience: {player.xp} / {next_xp}",
-                f"Hit Points: {player.hp} / {player.maxhp}",
-                f"Attack Power: {player.atk}",
-                f"Accuracy: {round((player.accuracy + player.acu) / 10, 1)}%",
-                f"Speed: {1000 - player.agi}",
-                f"Magic: {player.mag} / {player.maxmag}",
-                f"Wealth: {player.col} col"
-            ]
+            # TAB 2: Patient Status
+            elif current_tab == 2:
+                h_font = get_font(18, bold=True)
+                stat_f = get_font(14)
+                window.blit(safe_render(h_font, f"Medical Record: {player.name}", True, COLOR_TEXT_MAIN), (50, 145))
 
-            for idx, s in enumerate(stats_left):
-                col_c = COLOR_TEXT_GOLD if "Wealth" in s else (COLOR_TEXT_GREEN if "Hit Points" in s else COLOR_TEXT_MAIN)
-                window.blit(safe_render(stat_f, s, True, col_c), (55, 175 + idx * 24))
+                next_xp = xp_thresholds[player.level] if (xp_thresholds and player.level in xp_thresholds) else "N/A"
+                stats_left = [
+                    f"Level: {player.level}",
+                    f"Experience: {player.xp} / {next_xp}",
+                    f"Hit Points: {player.hp} / {player.maxhp}",
+                    f"Attack Power: {player.atk}",
+                    f"Accuracy: {round((player.accuracy + player.acu) / 10, 1)}%",
+                    f"Speed: {1000 - player.agi}",
+                    f"Magic: {player.mag} / {player.maxmag}",
+                    f"Wealth: {player.col} col"
+                ]
 
-            # Right Column: Skills & Inventory summary
-            window.blit(safe_render(h_font, "Known Skills:", True, COLOR_TEXT_MAIN), (380, 145))
-            if player.known_skills:
-                for idx, sk in enumerate(player.known_skills[:5]):
-                    sk_txt = f"- {sk.name.title()}: Cost {sk.cost} MP | Power {sk.damage}"
-                    window.blit(safe_render(stat_f, sk_txt, True, COLOR_TEXT_MUTED), (385, 175 + idx * 24))
-            else:
-                window.blit(safe_render(stat_f, "No skills learned yet.", True, COLOR_TEXT_MUTED), (385, 175))
+                for idx, s in enumerate(stats_left):
+                    col_c = COLOR_TEXT_GOLD if "Wealth" in s else (COLOR_TEXT_GREEN if "Hit Points" in s else COLOR_TEXT_MAIN)
+                    window.blit(safe_render(stat_f, s, True, col_c), (55, 175 + idx * 24))
 
-            window.blit(safe_render(h_font, "Inventory Overview:", True, COLOR_TEXT_MAIN), (660, 145))
-            if player.inventory.contents:
-                for idx, (item, count) in enumerate(list(player.inventory.contents.items())[:5]):
-                    inv_txt = f"{count}x {item.name} ({item.sell_price} col)"
-                    window.blit(safe_render(stat_f, inv_txt, True, COLOR_TEXT_MUTED), (665, 175 + idx * 24))
-            else:
-                window.blit(safe_render(stat_f, "Pockets are currently empty.", True, COLOR_TEXT_MUTED), (665, 175))
+                # Right Column: Skills & Inventory summary
+                window.blit(safe_render(h_font, "Known Skills:", True, COLOR_TEXT_MAIN), (380, 145))
+                if player.known_skills:
+                    for idx, sk in enumerate(player.known_skills[:5]):
+                        sk_txt = f"- {sk.name.title()}: Cost {sk.cost} MP | Power {sk.damage}"
+                        window.blit(safe_render(stat_f, sk_txt, True, COLOR_TEXT_MUTED), (385, 175 + idx * 24))
+                else:
+                    window.blit(safe_render(stat_f, "No skills learned yet.", True, COLOR_TEXT_MUTED), (385, 175))
 
-        # TAB 3: Specialized Ward (Modular placeholder for future features)
-        elif current_tab == 3:
-            h_font = get_font(19, bold=True)
-            body_font = get_font(15)
+                window.blit(safe_render(h_font, "Inventory Overview:", True, COLOR_TEXT_MAIN), (660, 145))
+                if player.inventory.contents:
+                    for idx, (item, count) in enumerate(list(player.inventory.contents.items())[:5]):
+                        inv_txt = f"{count}x {item.name} ({item.sell_price} col)"
+                        window.blit(safe_render(stat_f, inv_txt, True, COLOR_TEXT_MUTED), (665, 175 + idx * 24))
+                else:
+                    window.blit(safe_render(stat_f, "Pockets are currently empty.", True, COLOR_TEXT_MUTED), (665, 175))
 
-            window.blit(safe_render(h_font, "Specialized Surgery & Enchantment Ward", True, COLOR_TEXT_MAIN), (50, 150))
-            desc1 = "Notice: This medical ward is currently undergoing renovations by the Greentown builders."
-            desc2 = "Advanced organ transplants, permanent condition cures, and blessing wards will arrive here soon."
-            window.blit(safe_render(body_font, desc1, True, COLOR_TEXT_MUTED), (50, 185))
-            window.blit(safe_render(body_font, desc2, True, COLOR_TEXT_MUTED), (50, 215))
+            # TAB 3: Specialized Ward (Modular placeholder for future features)
+            elif current_tab == 3:
+                h_font = get_font(19, bold=True)
+                body_font = get_font(15)
 
-            placeholder_box = pg.Rect(50, 260, 400, 60)
-            pg.draw.rect(window, COLOR_PANEL_ALT, placeholder_box, border_radius=6)
-            pg.draw.rect(window, COLOR_PANEL_BORDER, placeholder_box, width=1, border_radius=6)
-            window.blit(safe_render(body_font, "[ Feature Expansion Slot - Ready For New Wards ]", True, COLOR_TEXT_GOLD), (70, 280))
+                window.blit(safe_render(h_font, "Specialized Surgery & Enchantment Ward", True, COLOR_TEXT_MAIN), (50, 150))
+                desc1 = "Notice: This medical ward is currently undergoing renovations by the Greentown builders."
+                desc2 = "Advanced organ transplants, permanent condition cures, and blessing wards will arrive here soon."
+                window.blit(safe_render(body_font, desc1, True, COLOR_TEXT_MUTED), (50, 185))
+                window.blit(safe_render(body_font, desc2, True, COLOR_TEXT_MUTED), (50, 215))
 
-        # Activity Log Panel (Bottom)
-        log_panel_rect = pg.Rect(30, 455, win_width - 60, 125)
-        pg.draw.rect(window, COLOR_PANEL_ALT, log_panel_rect, border_radius=8)
-        pg.draw.rect(window, COLOR_PANEL_BORDER, log_panel_rect, width=1, border_radius=8)
+                placeholder_box = pg.Rect(50, 260, 400, 60)
+                pg.draw.rect(window, COLOR_PANEL_ALT, placeholder_box, border_radius=6)
+                pg.draw.rect(window, COLOR_PANEL_BORDER, placeholder_box, width=1, border_radius=6)
+                window.blit(safe_render(body_font, "[ Feature Expansion Slot - Ready For New Wards ]", True, COLOR_TEXT_GOLD), (70, 280))
 
-        log_h_font = get_font(14, bold=True)
-        window.blit(safe_render(log_h_font, "HOSPITAL ACTIVITY LOG", True, COLOR_TEXT_MUTED), (45, 462))
+            # Activity Log Panel (Bottom)
+            log_panel_rect = pg.Rect(30, 455, win_width - 60, 125)
+            pg.draw.rect(window, COLOR_PANEL_ALT, log_panel_rect, border_radius=8)
+            pg.draw.rect(window, COLOR_PANEL_BORDER, log_panel_rect, width=1, border_radius=8)
 
-        log_font = get_font(13)
-        for idx, line in enumerate(reversed(hospital_logs[-4:])):
-            txt_color = COLOR_TEXT_GOLD if "MIRACLE" in line or "complete" in line else (COLOR_TEXT_RED if "Ouch" in line or "dud" in line else COLOR_TEXT_MAIN)
-            window.blit(safe_render(log_font, f"- {line}", True, txt_color), (45, 485 + idx * 20))
+            log_h_font = get_font(14, bold=True)
+            window.blit(safe_render(log_h_font, "HOSPITAL ACTIVITY LOG", True, COLOR_TEXT_MUTED), (45, 462))
 
-        # Bottom Hints
-        hint_font = get_font(12)
-        hint_str = "[1-4 / Left-Right]: Switch Tabs   [Enter]: Perform Service   [Esc]: Leave Hospital"
-        window.blit(safe_render(hint_font, hint_str, True, COLOR_TEXT_MUTED), (30, win_height - 25))
+            log_font = get_font(13)
+            for idx, line in enumerate(reversed(hospital_logs[-4:])):
+                txt_color = COLOR_TEXT_GOLD if "MIRACLE" in line or "complete" in line else (COLOR_TEXT_RED if "Ouch" in line or "dud" in line else COLOR_TEXT_MAIN)
+                window.blit(safe_render(log_font, f"- {line}", True, txt_color), (45, 485 + idx * 20))
 
-        pg.display.flip()
-        clock.tick(60)
+            # Bottom Hints
+            hint_font = get_font(12)
+            hint_str = "[1-4 / Left-Right]: Switch Tabs   [Enter]: Perform Service   [Esc]: Leave Hospital"
+            window.blit(safe_render(hint_font, hint_str, True, COLOR_TEXT_MUTED), (30, win_height - 25))
 
-    # Clean up and refocus terminal
-    refocus_terminal(terminal_hwnd)
+            host.flip()
+            clock.tick(60)
+    finally:
+        host.close()
 
     # Print summary to terminal
     spent = start_col - player.col
@@ -965,32 +1011,19 @@ def run_hospital_gui(hospital, player, world=None, xp_thresholds=None):
 # ---------------------------------------------------------------------------
 def run_marketplace_gui(marketplace, player, world=None, xp_thresholds=None):
     """
-    Opens an interactive Pygame UI for Greentown Marketplace.
-    Features:
-    - Tab 1: Buy Wares (Displays market stock, scrolling, item details, buy action).
-    - Tab 2: Sell Items (Displays player inventory, scrolling, unit/total value, sell 1 / sell all).
-    - Tab 3: Market Info (Detailed character status & market classification).
-    - Tab 4: Black Market (Underworld broker interface, ready for future expansion).
-    - Leave Market button / Escape.
-    - Clickable and keyboard navigable.
-    - Concise transaction summary logged to terminal upon exit.
+    Opens an interactive Pygame UI for Greentown Marketplace inside the
+    persistent GameWindow viewport (with standalone fallback).
     """
-    flush_terminal_input()
-    ensure_pygame()
-    terminal_hwnd = get_terminal_hwnd()
-
     marketplace.stock_inventory()
 
     win_width = 1000
     win_height = 660
-    window = pg.display.set_mode((win_width, win_height))
-    pg.display.set_caption(f"{marketplace.name.title()} (Class {marketplace.level} Market)")
-
-    pg.event.clear()
-    pg_hwnd = pg.display.get_wm_info()['window']
-    focus_pygame_window(pg_hwnd)
-
-    clock = pg.time.Clock()
+    host = EmbeddedPanelHost(
+        win_width, win_height,
+        f"{marketplace.name.title()} (Class {marketplace.level} Market)",
+    )
+    window = host.surface
+    clock = host.clock
     running = True
     start_time = time.time()
 
@@ -1052,422 +1085,422 @@ def run_marketplace_gui(marketplace, player, world=None, xp_thresholds=None):
 
         add_log(f"Sold {to_sell}x {item.name} for {item.sell_price * to_sell} col.")
 
-    while running:
-        mouse_pos = pg.mouse.get_pos()
-        current_tab = state['tab']
-        elapsed = time.time() - start_time
+    try:
+        while running:
+            mouse_pos = host.mouse_pos()
+            current_tab = state['tab']
+            elapsed = time.time() - start_time
 
-        # Available items in market
-        buyable_items = [it for it in marketplace.inventory.keys() if marketplace.inventory.get(it, 0) > 0]
-        # Player inventory items
-        sellable_items = list(player.inventory.contents.keys())
+            # Available items in market
+            buyable_items = [it for it in marketplace.inventory.keys() if marketplace.inventory.get(it, 0) > 0]
+            # Player inventory items
+            sellable_items = list(player.inventory.contents.keys())
 
-        # Clamp indices
-        if buyable_items:
-            state['buy_idx'] = max(0, min(state['buy_idx'], len(buyable_items) - 1))
-        else:
-            state['buy_idx'] = 0
+            # Clamp indices
+            if buyable_items:
+                state['buy_idx'] = max(0, min(state['buy_idx'], len(buyable_items) - 1))
+            else:
+                state['buy_idx'] = 0
 
-        if sellable_items:
-            state['sell_idx'] = max(0, min(state['sell_idx'], len(sellable_items) - 1))
-        else:
-            state['sell_idx'] = 0
+            if sellable_items:
+                state['sell_idx'] = max(0, min(state['sell_idx'], len(sellable_items) - 1))
+            else:
+                state['sell_idx'] = 0
 
-        # Adjust scroll offsets so selected item is always visible
-        if buyable_items:
-            if state['buy_idx'] < state['buy_scroll']:
-                state['buy_scroll'] = state['buy_idx']
-            elif state['buy_idx'] >= state['buy_scroll'] + 7:
-                state['buy_scroll'] = state['buy_idx'] - 6
+            # Adjust scroll offsets so selected item is always visible
+            if buyable_items:
+                if state['buy_idx'] < state['buy_scroll']:
+                    state['buy_scroll'] = state['buy_idx']
+                elif state['buy_idx'] >= state['buy_scroll'] + 7:
+                    state['buy_scroll'] = state['buy_idx'] - 6
 
-        if sellable_items:
-            if state['sell_idx'] < state['sell_scroll']:
-                state['sell_scroll'] = state['sell_idx']
-            elif state['sell_idx'] >= state['sell_scroll'] + 7:
-                state['sell_scroll'] = state['sell_idx'] - 6
+            if sellable_items:
+                if state['sell_idx'] < state['sell_scroll']:
+                    state['sell_scroll'] = state['sell_idx']
+                elif state['sell_idx'] >= state['sell_scroll'] + 7:
+                    state['sell_scroll'] = state['sell_idx'] - 6
 
-        buttons = []
+            buttons = []
 
-        # Tabs
-        tab_w = 160
-        for i, tab_title in enumerate(tabs):
-            t_btn = Button(
-                rect=(30 + i * (tab_w + 10), 80, tab_w, 38),
-                text=tab_title,
-                callback=lambda idx=i: state.update(tab=idx),
-                bg_color=COLOR_BTN_TAB_ACTIVE if i == current_tab else COLOR_BTN_TAB,
-                hover_color=COLOR_BTN_HOVER,
-                font_size=15,
-                bold=(i == current_tab)
-            )
-            buttons.append(t_btn)
+            # Tabs
+            tab_w = 160
+            for i, tab_title in enumerate(tabs):
+                t_btn = Button(
+                    rect=(30 + i * (tab_w + 10), 80, tab_w, 38),
+                    text=tab_title,
+                    callback=lambda idx=i: state.update(tab=idx),
+                    bg_color=COLOR_BTN_TAB_ACTIVE if i == current_tab else COLOR_BTN_TAB,
+                    hover_color=COLOR_BTN_HOVER,
+                    font_size=15,
+                    bold=(i == current_tab)
+                )
+                buttons.append(t_btn)
 
-        # Leave button
-        leave_btn = Button(
-            rect=(win_width - 160, 80, 130, 38),
-            text="Leave Market",
-            callback=None,
-            bg_color=COLOR_BTN_MINUS,
-            hover_color=COLOR_BTN_MINUS_HOVER,
-            font_size=15,
-            bold=True
-        )
-        buttons.append(leave_btn)
-
-        # Buy / Sell action buttons
-        buy_action_btn = None
-        sell_one_btn = None
-        sell_all_btn = None
-
-        if current_tab == 0 and buyable_items:
-            active_item = buyable_items[state['buy_idx']]
-            can_afford = (player.col >= active_item.sell_price)
-            buy_action_btn = Button(
-                rect=(700, 385, 230, 46),
-                text=f"Buy Item ({active_item.sell_price} Col)",
-                callback=lambda it=active_item: do_buy(it),
-                bg_color=COLOR_BTN_ACTION,
-                hover_color=COLOR_BTN_ACTION_HOVER,
-                font_size=16,
-                bold=True,
-                enabled=can_afford
-            )
-            buttons.append(buy_action_btn)
-
-        elif current_tab == 1 and sellable_items:
-            active_item = sellable_items[state['sell_idx']]
-            cnt = player.inventory.contents.get(active_item, 0)
-            sell_one_btn = Button(
-                rect=(700, 360, 230, 40),
-                text=f"Sell 1 ({active_item.sell_price} Col)",
-                callback=lambda it=active_item: do_sell(it, False),
-                bg_color=COLOR_BTN_PLUS,
-                hover_color=COLOR_BTN_PLUS_HOVER,
+            # Leave button
+            leave_btn = Button(
+                rect=(win_width - 160, 80, 130, 38),
+                text="Leave Market",
+                callback=None,
+                bg_color=COLOR_BTN_MINUS,
+                hover_color=COLOR_BTN_MINUS_HOVER,
                 font_size=15,
                 bold=True
             )
-            sell_all_btn = Button(
-                rect=(700, 410, 230, 40),
-                text=f"Sell All ({active_item.sell_price * cnt} Col)",
-                callback=lambda it=active_item: do_sell(it, True),
-                bg_color=COLOR_BTN_ACTION,
-                hover_color=COLOR_BTN_ACTION_HOVER,
-                font_size=15,
-                bold=True
-            )
-            buttons.extend([sell_one_btn, sell_all_btn])
+            buttons.append(leave_btn)
 
-        for event in pg.event.get():
-            if event.type == pg.QUIT:
-                running = False
-                break
-            elif event.type == pg.KEYDOWN:
-                if elapsed < 0.25 and event.key in [pg.K_ESCAPE, pg.K_RETURN]:
-                    continue
-                if event.key == pg.K_ESCAPE:
+            # Buy / Sell action buttons
+            buy_action_btn = None
+            sell_one_btn = None
+            sell_all_btn = None
+
+            if current_tab == 0 and buyable_items:
+                active_item = buyable_items[state['buy_idx']]
+                can_afford = (player.col >= active_item.sell_price)
+                buy_action_btn = Button(
+                    rect=(700, 385, 230, 46),
+                    text=f"Buy Item ({active_item.sell_price} Col)",
+                    callback=lambda it=active_item: do_buy(it),
+                    bg_color=COLOR_BTN_ACTION,
+                    hover_color=COLOR_BTN_ACTION_HOVER,
+                    font_size=16,
+                    bold=True,
+                    enabled=can_afford
+                )
+                buttons.append(buy_action_btn)
+
+            elif current_tab == 1 and sellable_items:
+                active_item = sellable_items[state['sell_idx']]
+                cnt = player.inventory.contents.get(active_item, 0)
+                sell_one_btn = Button(
+                    rect=(700, 360, 230, 40),
+                    text=f"Sell 1 ({active_item.sell_price} Col)",
+                    callback=lambda it=active_item: do_sell(it, False),
+                    bg_color=COLOR_BTN_PLUS,
+                    hover_color=COLOR_BTN_PLUS_HOVER,
+                    font_size=15,
+                    bold=True
+                )
+                sell_all_btn = Button(
+                    rect=(700, 410, 230, 40),
+                    text=f"Sell All ({active_item.sell_price * cnt} Col)",
+                    callback=lambda it=active_item: do_sell(it, True),
+                    bg_color=COLOR_BTN_ACTION,
+                    hover_color=COLOR_BTN_ACTION_HOVER,
+                    font_size=15,
+                    bold=True
+                )
+                buttons.extend([sell_one_btn, sell_all_btn])
+
+            for event in host.events():
+                if event.type == pg.QUIT:
                     running = False
                     break
-                elif event.key == pg.K_1:
-                    state['tab'] = 0
-                elif event.key == pg.K_2:
-                    state['tab'] = 1
-                elif event.key == pg.K_3:
-                    state['tab'] = 2
-                elif event.key == pg.K_4:
-                    state['tab'] = 3
-                elif event.key == pg.K_LEFT:
-                    state['tab'] = (state['tab'] - 1) % len(tabs)
-                elif event.key == pg.K_RIGHT:
-                    state['tab'] = (state['tab'] + 1) % len(tabs)
-                elif event.key == pg.K_UP:
-                    if current_tab == 0 and buyable_items:
-                        state['buy_idx'] = (state['buy_idx'] - 1) % len(buyable_items)
-                    elif current_tab == 1 and sellable_items:
-                        state['sell_idx'] = (state['sell_idx'] - 1) % len(sellable_items)
-                elif event.key == pg.K_DOWN:
-                    if current_tab == 0 and buyable_items:
-                        state['buy_idx'] = (state['buy_idx'] + 1) % len(buyable_items)
-                    elif current_tab == 1 and sellable_items:
-                        state['sell_idx'] = (state['sell_idx'] + 1) % len(sellable_items)
-                elif event.key == pg.K_RETURN:
-                    if current_tab == 0 and buy_action_btn and buy_action_btn.enabled:
-                        do_buy(buyable_items[state['buy_idx']])
-                    elif current_tab == 1 and sell_one_btn:
-                        do_sell(sellable_items[state['sell_idx']], False)
-
-            elif event.type == pg.MOUSEWHEEL:
-                if current_tab == 0 and buyable_items:
-                    state['buy_scroll'] = max(0, min(max(0, len(buyable_items) - 7), state['buy_scroll'] - event.y))
-                elif current_tab == 1 and sellable_items:
-                    state['sell_scroll'] = max(0, min(max(0, len(sellable_items) - 7), state['sell_scroll'] - event.y))
-
-            elif event.type == pg.MOUSEBUTTONDOWN and event.button == 1:
-                # Check item list clicks
-                if current_tab == 0:
-                    visible_slice = buyable_items[state['buy_scroll']: state['buy_scroll'] + 7]
-                    for idx, _ in enumerate(visible_slice):
-                        item_r = pg.Rect(50, 195 + idx * 36, 600, 32)
-                        if item_r.collidepoint(event.pos):
-                            state['buy_idx'] = state['buy_scroll'] + idx
-                elif current_tab == 1:
-                    visible_slice = sellable_items[state['sell_scroll']: state['sell_scroll'] + 7]
-                    for idx, _ in enumerate(visible_slice):
-                        item_r = pg.Rect(50, 195 + idx * 36, 600, 32)
-                        if item_r.collidepoint(event.pos):
-                            state['sell_idx'] = state['sell_scroll'] + idx
-
-            for i, b in enumerate(buttons):
-                if b.handle_event(event, mouse_pos):
-                    if b is leave_btn:
+                elif event.type == pg.KEYDOWN:
+                    if elapsed < 0.25 and event.key in [pg.K_ESCAPE, pg.K_RETURN]:
+                        continue
+                    if event.key == pg.K_ESCAPE:
                         running = False
                         break
-                    elif i < len(tabs):
-                        state['tab'] = i
+                    elif event.key == pg.K_1:
+                        state['tab'] = 0
+                    elif event.key == pg.K_2:
+                        state['tab'] = 1
+                    elif event.key == pg.K_3:
+                        state['tab'] = 2
+                    elif event.key == pg.K_4:
+                        state['tab'] = 3
+                    elif event.key == pg.K_LEFT:
+                        state['tab'] = (state['tab'] - 1) % len(tabs)
+                    elif event.key == pg.K_RIGHT:
+                        state['tab'] = (state['tab'] + 1) % len(tabs)
+                    elif event.key == pg.K_UP:
+                        if current_tab == 0 and buyable_items:
+                            state['buy_idx'] = (state['buy_idx'] - 1) % len(buyable_items)
+                        elif current_tab == 1 and sellable_items:
+                            state['sell_idx'] = (state['sell_idx'] - 1) % len(sellable_items)
+                    elif event.key == pg.K_DOWN:
+                        if current_tab == 0 and buyable_items:
+                            state['buy_idx'] = (state['buy_idx'] + 1) % len(buyable_items)
+                        elif current_tab == 1 and sellable_items:
+                            state['sell_idx'] = (state['sell_idx'] + 1) % len(sellable_items)
+                    elif event.key == pg.K_RETURN:
+                        if current_tab == 0 and buy_action_btn and buy_action_btn.enabled:
+                            do_buy(buyable_items[state['buy_idx']])
+                        elif current_tab == 1 and sell_one_btn:
+                            do_sell(sellable_items[state['sell_idx']], False)
 
-        # Re-sync items after any buy/sell action
-        buyable_items = [it for it in marketplace.inventory.keys() if marketplace.inventory.get(it, 0) > 0]
-        sellable_items = list(player.inventory.contents.keys())
-        if buyable_items:
-            state['buy_idx'] = max(0, min(state['buy_idx'], len(buyable_items) - 1))
-        else:
-            state['buy_idx'] = 0
-        if sellable_items:
-            state['sell_idx'] = max(0, min(state['sell_idx'], len(sellable_items) - 1))
-        else:
-            state['sell_idx'] = 0
+                elif event.type == pg.MOUSEWHEEL:
+                    if current_tab == 0 and buyable_items:
+                        state['buy_scroll'] = max(0, min(max(0, len(buyable_items) - 7), state['buy_scroll'] - event.y))
+                    elif current_tab == 1 and sellable_items:
+                        state['sell_scroll'] = max(0, min(max(0, len(sellable_items) - 7), state['sell_scroll'] - event.y))
 
-        if not running:
-            break
+                elif event.type == pg.MOUSEBUTTONDOWN and event.button == 1:
+                    # Check item list clicks
+                    if current_tab == 0:
+                        visible_slice = buyable_items[state['buy_scroll']: state['buy_scroll'] + 7]
+                        for idx, _ in enumerate(visible_slice):
+                            item_r = pg.Rect(50, 195 + idx * 36, 600, 32)
+                            if item_r.collidepoint(event.pos):
+                                state['buy_idx'] = state['buy_scroll'] + idx
+                    elif current_tab == 1:
+                        visible_slice = sellable_items[state['sell_scroll']: state['sell_scroll'] + 7]
+                        for idx, _ in enumerate(visible_slice):
+                            item_r = pg.Rect(50, 195 + idx * 36, 600, 32)
+                            if item_r.collidepoint(event.pos):
+                                state['sell_idx'] = state['sell_scroll'] + idx
 
-        # Render UI
-        window.fill(COLOR_BG)
+                for i, b in enumerate(buttons):
+                    if b.handle_event(event, mouse_pos):
+                        if b is leave_btn:
+                            running = False
+                            break
+                        elif i < len(tabs):
+                            state['tab'] = i
 
-        # Header Banner
-        header_rect = pg.Rect(0, 0, win_width, 70)
-        pg.draw.rect(window, COLOR_HEADER_BG, header_rect)
-        pg.draw.line(window, COLOR_PANEL_BORDER, (0, 70), (win_width, 70), 1)
-
-        title_font = get_font(22, bold=True)
-        window.blit(safe_render(title_font, marketplace.name.title(), True, COLOR_TEXT_MAIN), (30, 12))
-
-        sub_font = get_font(14)
-        inv_total = sum(player.inventory.contents.values())
-        sub_str = f"Class {marketplace.level} Central Market   |   Adventurer: {player.name}   |   Pockets: {inv_total} items"
-        window.blit(safe_render(sub_font, sub_str, True, COLOR_TEXT_MUTED), (32, 40))
-
-        # Balance display
-        col_txt = safe_render(get_font(20, bold=True), f"{player.col} Col", True, COLOR_TEXT_GOLD)
-        window.blit(col_txt, (win_width - 200, 22))
-
-        # Draw Tab Buttons
-        for b in buttons:
-            b.draw(window)
-
-        # Main Workspace Panel
-        panel_rect = pg.Rect(30, 130, win_width - 60, 335)
-        pg.draw.rect(window, COLOR_PANEL, panel_rect, border_radius=8)
-        pg.draw.rect(window, COLOR_PANEL_BORDER, panel_rect, width=1, border_radius=8)
-
-        # TAB 0: Buy Wares
-        if current_tab == 0:
-            h_font = get_font(18, bold=True)
-            item_font = get_font(15)
-            val_font = get_font(14, bold=True)
-            stat_f = get_font(13)
-
-            count_str = f"({len(buyable_items)} items available)"
-            window.blit(safe_render(h_font, f"Available Market Stock {count_str}", True, COLOR_TEXT_MAIN), (50, 145))
-            window.blit(safe_render(stat_f, "Click or [Up/Down] to select an item. Press [Enter] or 'Buy Item' to purchase.", True, COLOR_TEXT_MUTED), (50, 170))
-
-            if not buyable_items:
-                window.blit(safe_render(item_font, "All stock has been purchased for today!", True, COLOR_TEXT_MUTED), (60, 220))
+            # Re-sync items after any buy/sell action
+            buyable_items = [it for it in marketplace.inventory.keys() if marketplace.inventory.get(it, 0) > 0]
+            sellable_items = list(player.inventory.contents.keys())
+            if buyable_items:
+                state['buy_idx'] = max(0, min(state['buy_idx'], len(buyable_items) - 1))
             else:
-                visible_slice = buyable_items[state['buy_scroll']: state['buy_scroll'] + 7]
-                for idx, it in enumerate(visible_slice):
-                    actual_idx = state['buy_scroll'] + idx
-                    row_r = pg.Rect(50, 195 + idx * 36, 610, 32)
-                    is_sel = (actual_idx == state['buy_idx'])
-                    r_bg = (55, 68, 92) if is_sel else ((42, 50, 68) if idx % 2 == 0 else COLOR_PANEL_ALT)
-                    pg.draw.rect(window, r_bg, row_r, border_radius=5)
-                    if is_sel:
-                        pg.draw.rect(window, COLOR_BTN_FOCUS, row_r, width=2, border_radius=5)
-
-                    name_col = COLOR_TEXT_GOLD if is_sel else COLOR_TEXT_MAIN
-                    window.blit(safe_render(item_font, it.name.title(), True, name_col), (60, 201 + idx * 36))
-
-                    stock_cnt = marketplace.inventory.get(it, 0)
-                    stock_str = f"Stock: {stock_cnt}"
-                    window.blit(safe_render(stat_f, stock_str, True, COLOR_TEXT_MUTED), (380, 202 + idx * 36))
-
-                    price_str = f"{it.sell_price} Col"
-                    window.blit(safe_render(val_font, price_str, True, COLOR_TEXT_GOLD), (530, 201 + idx * 36))
-
-                # Scroll indicator
-                if len(buyable_items) > 7:
-                    scroll_info = f"Viewing {state['buy_scroll'] + 1}-{min(len(buyable_items), state['buy_scroll'] + 7)} of {len(buyable_items)}"
-                    window.blit(safe_render(stat_f, scroll_info, True, COLOR_TEXT_MUTED), (490, 148))
-
-                # Right Details Panel for Selected Item
-                details_r = pg.Rect(680, 150, 260, 220)
-                pg.draw.rect(window, COLOR_PANEL_ALT, details_r, border_radius=8)
-                pg.draw.rect(window, COLOR_PANEL_BORDER, details_r, width=1, border_radius=8)
-
-                sel_item = buyable_items[state['buy_idx']]
-                window.blit(safe_render(h_font, sel_item.name.title(), True, COLOR_TEXT_GOLD), (695, 165))
-
-                details = [
-                    f"Item Level: {sel_item.level}",
-                    f"Rarity: {sel_item.rarity}",
-                    f"Price: {sel_item.sell_price} Col",
-                    f"Stock: {marketplace.inventory.get(sel_item, 0)} left"
-                ]
-                if sel_item.power > 0:
-                    details.append(f"Power: +{sel_item.power}")
-                if sel_item.potency > 0:
-                    details.append(f"Potency: +{sel_item.potency}")
-                if sel_item.is_ingredient:
-                    details.append("Alchemical Ingredient: Yes")
-
-                for d_idx, d_line in enumerate(details):
-                    window.blit(safe_render(stat_f, d_line, True, COLOR_TEXT_MAIN), (695, 200 + d_idx * 22))
-
-                if buy_action_btn:
-                    buy_action_btn.draw(window)
-
-        # TAB 1: Sell Items
-        elif current_tab == 1:
-            h_font = get_font(18, bold=True)
-            item_font = get_font(15)
-            val_font = get_font(14, bold=True)
-            stat_f = get_font(13)
-
-            count_str = f"({len(sellable_items)} unique items)"
-            window.blit(safe_render(h_font, f"Your Inventory Spoils {count_str}", True, COLOR_TEXT_MAIN), (50, 145))
-            window.blit(safe_render(stat_f, "Select an item to sell. Merchants pay fair col for all valid wares.", True, COLOR_TEXT_MUTED), (50, 170))
-
-            if not sellable_items:
-                window.blit(safe_render(item_font, "Your inventory is currently empty! Slay monsters to acquire loot.", True, COLOR_TEXT_MUTED), (60, 220))
+                state['buy_idx'] = 0
+            if sellable_items:
+                state['sell_idx'] = max(0, min(state['sell_idx'], len(sellable_items) - 1))
             else:
-                visible_slice = sellable_items[state['sell_scroll']: state['sell_scroll'] + 7]
-                for idx, it in enumerate(visible_slice):
-                    actual_idx = state['sell_scroll'] + idx
-                    row_r = pg.Rect(50, 195 + idx * 36, 610, 32)
-                    is_sel = (actual_idx == state['sell_idx'])
-                    r_bg = (55, 68, 92) if is_sel else ((42, 50, 68) if idx % 2 == 0 else COLOR_PANEL_ALT)
-                    pg.draw.rect(window, r_bg, row_r, border_radius=5)
-                    if is_sel:
-                        pg.draw.rect(window, COLOR_BTN_FOCUS, row_r, width=2, border_radius=5)
+                state['sell_idx'] = 0
 
-                    name_col = COLOR_TEXT_GOLD if is_sel else COLOR_TEXT_MAIN
-                    window.blit(safe_render(item_font, it.name.title(), True, name_col), (60, 201 + idx * 36))
+            if not running:
+                break
 
-                    cnt = player.inventory.contents.get(it, 0)
-                    window.blit(safe_render(stat_f, f"Quantity: {cnt}", True, COLOR_TEXT_MUTED), (380, 202 + idx * 36))
+            # Render UI
+            window.fill(COLOR_BG)
 
-                    total_v = it.sell_price * cnt
-                    window.blit(safe_render(val_font, f"{it.sell_price} col ea ({total_v} tot)", True, COLOR_TEXT_GOLD), (490, 201 + idx * 36))
+            # Header Banner
+            header_rect = pg.Rect(0, 0, win_width, 70)
+            pg.draw.rect(window, COLOR_HEADER_BG, header_rect)
+            pg.draw.line(window, COLOR_PANEL_BORDER, (0, 70), (win_width, 70), 1)
 
-                # Scroll indicator
-                if len(sellable_items) > 7:
-                    scroll_info = f"Viewing {state['sell_scroll'] + 1}-{min(len(sellable_items), state['sell_scroll'] + 7)} of {len(sellable_items)}"
-                    window.blit(safe_render(stat_f, scroll_info, True, COLOR_TEXT_MUTED), (490, 148))
+            title_font = get_font(22, bold=True)
+            window.blit(safe_render(title_font, marketplace.name.title(), True, COLOR_TEXT_MAIN), (30, 12))
 
-                # Right Details Panel for Selected Item
-                details_r = pg.Rect(680, 150, 260, 200)
-                pg.draw.rect(window, COLOR_PANEL_ALT, details_r, border_radius=8)
-                pg.draw.rect(window, COLOR_PANEL_BORDER, details_r, width=1, border_radius=8)
+            sub_font = get_font(14)
+            inv_total = sum(player.inventory.contents.values())
+            sub_str = f"Class {marketplace.level} Central Market   |   Adventurer: {player.name}   |   Pockets: {inv_total} items"
+            window.blit(safe_render(sub_font, sub_str, True, COLOR_TEXT_MUTED), (32, 40))
 
-                sel_item = sellable_items[state['sell_idx']]
-                window.blit(safe_render(h_font, sel_item.name.title(), True, COLOR_TEXT_GOLD), (695, 165))
+            # Balance display
+            col_txt = safe_render(get_font(20, bold=True), f"{player.col} Col", True, COLOR_TEXT_GOLD)
+            window.blit(col_txt, (win_width - 200, 22))
 
-                item_cnt = player.inventory.contents.get(sel_item, 0)
-                details = [
-                    f"Owned: {item_cnt}",
-                    f"Sell Value: {sel_item.sell_price} Col each",
-                    f"Total Value: {sel_item.sell_price * item_cnt} Col",
-                    f"Item Level: {sel_item.level}"
+            # Draw Tab Buttons
+            for b in buttons:
+                b.draw(window)
+
+            # Main Workspace Panel
+            panel_rect = pg.Rect(30, 130, win_width - 60, 335)
+            pg.draw.rect(window, COLOR_PANEL, panel_rect, border_radius=8)
+            pg.draw.rect(window, COLOR_PANEL_BORDER, panel_rect, width=1, border_radius=8)
+
+            # TAB 0: Buy Wares
+            if current_tab == 0:
+                h_font = get_font(18, bold=True)
+                item_font = get_font(15)
+                val_font = get_font(14, bold=True)
+                stat_f = get_font(13)
+
+                count_str = f"({len(buyable_items)} items available)"
+                window.blit(safe_render(h_font, f"Available Market Stock {count_str}", True, COLOR_TEXT_MAIN), (50, 145))
+                window.blit(safe_render(stat_f, "Click or [Up/Down] to select an item. Press [Enter] or 'Buy Item' to purchase.", True, COLOR_TEXT_MUTED), (50, 170))
+
+                if not buyable_items:
+                    window.blit(safe_render(item_font, "All stock has been purchased for today!", True, COLOR_TEXT_MUTED), (60, 220))
+                else:
+                    visible_slice = buyable_items[state['buy_scroll']: state['buy_scroll'] + 7]
+                    for idx, it in enumerate(visible_slice):
+                        actual_idx = state['buy_scroll'] + idx
+                        row_r = pg.Rect(50, 195 + idx * 36, 610, 32)
+                        is_sel = (actual_idx == state['buy_idx'])
+                        r_bg = (55, 68, 92) if is_sel else ((42, 50, 68) if idx % 2 == 0 else COLOR_PANEL_ALT)
+                        pg.draw.rect(window, r_bg, row_r, border_radius=5)
+                        if is_sel:
+                            pg.draw.rect(window, COLOR_BTN_FOCUS, row_r, width=2, border_radius=5)
+
+                        name_col = COLOR_TEXT_GOLD if is_sel else COLOR_TEXT_MAIN
+                        window.blit(safe_render(item_font, it.name.title(), True, name_col), (60, 201 + idx * 36))
+
+                        stock_cnt = marketplace.inventory.get(it, 0)
+                        stock_str = f"Stock: {stock_cnt}"
+                        window.blit(safe_render(stat_f, stock_str, True, COLOR_TEXT_MUTED), (380, 202 + idx * 36))
+
+                        price_str = f"{it.sell_price} Col"
+                        window.blit(safe_render(val_font, price_str, True, COLOR_TEXT_GOLD), (530, 201 + idx * 36))
+
+                    # Scroll indicator
+                    if len(buyable_items) > 7:
+                        scroll_info = f"Viewing {state['buy_scroll'] + 1}-{min(len(buyable_items), state['buy_scroll'] + 7)} of {len(buyable_items)}"
+                        window.blit(safe_render(stat_f, scroll_info, True, COLOR_TEXT_MUTED), (490, 148))
+
+                    # Right Details Panel for Selected Item
+                    details_r = pg.Rect(680, 150, 260, 220)
+                    pg.draw.rect(window, COLOR_PANEL_ALT, details_r, border_radius=8)
+                    pg.draw.rect(window, COLOR_PANEL_BORDER, details_r, width=1, border_radius=8)
+
+                    sel_item = buyable_items[state['buy_idx']]
+                    window.blit(safe_render(h_font, sel_item.name.title(), True, COLOR_TEXT_GOLD), (695, 165))
+
+                    details = [
+                        f"Item Level: {sel_item.level}",
+                        f"Rarity: {sel_item.rarity}",
+                        f"Price: {sel_item.sell_price} Col",
+                        f"Stock: {marketplace.inventory.get(sel_item, 0)} left"
+                    ]
+                    if sel_item.power > 0:
+                        details.append(f"Power: +{sel_item.power}")
+                    if sel_item.potency > 0:
+                        details.append(f"Potency: +{sel_item.potency}")
+                    if sel_item.is_ingredient:
+                        details.append("Alchemical Ingredient: Yes")
+
+                    for d_idx, d_line in enumerate(details):
+                        window.blit(safe_render(stat_f, d_line, True, COLOR_TEXT_MAIN), (695, 200 + d_idx * 22))
+
+                    if buy_action_btn:
+                        buy_action_btn.draw(window)
+
+            # TAB 1: Sell Items
+            elif current_tab == 1:
+                h_font = get_font(18, bold=True)
+                item_font = get_font(15)
+                val_font = get_font(14, bold=True)
+                stat_f = get_font(13)
+
+                count_str = f"({len(sellable_items)} unique items)"
+                window.blit(safe_render(h_font, f"Your Inventory Spoils {count_str}", True, COLOR_TEXT_MAIN), (50, 145))
+                window.blit(safe_render(stat_f, "Select an item to sell. Merchants pay fair col for all valid wares.", True, COLOR_TEXT_MUTED), (50, 170))
+
+                if not sellable_items:
+                    window.blit(safe_render(item_font, "Your inventory is currently empty! Slay monsters to acquire loot.", True, COLOR_TEXT_MUTED), (60, 220))
+                else:
+                    visible_slice = sellable_items[state['sell_scroll']: state['sell_scroll'] + 7]
+                    for idx, it in enumerate(visible_slice):
+                        actual_idx = state['sell_scroll'] + idx
+                        row_r = pg.Rect(50, 195 + idx * 36, 610, 32)
+                        is_sel = (actual_idx == state['sell_idx'])
+                        r_bg = (55, 68, 92) if is_sel else ((42, 50, 68) if idx % 2 == 0 else COLOR_PANEL_ALT)
+                        pg.draw.rect(window, r_bg, row_r, border_radius=5)
+                        if is_sel:
+                            pg.draw.rect(window, COLOR_BTN_FOCUS, row_r, width=2, border_radius=5)
+
+                        name_col = COLOR_TEXT_GOLD if is_sel else COLOR_TEXT_MAIN
+                        window.blit(safe_render(item_font, it.name.title(), True, name_col), (60, 201 + idx * 36))
+
+                        cnt = player.inventory.contents.get(it, 0)
+                        window.blit(safe_render(stat_f, f"Quantity: {cnt}", True, COLOR_TEXT_MUTED), (380, 202 + idx * 36))
+
+                        total_v = it.sell_price * cnt
+                        window.blit(safe_render(val_font, f"{it.sell_price} col ea ({total_v} tot)", True, COLOR_TEXT_GOLD), (490, 201 + idx * 36))
+
+                    # Scroll indicator
+                    if len(sellable_items) > 7:
+                        scroll_info = f"Viewing {state['sell_scroll'] + 1}-{min(len(sellable_items), state['sell_scroll'] + 7)} of {len(sellable_items)}"
+                        window.blit(safe_render(stat_f, scroll_info, True, COLOR_TEXT_MUTED), (490, 148))
+
+                    # Right Details Panel for Selected Item
+                    details_r = pg.Rect(680, 150, 260, 200)
+                    pg.draw.rect(window, COLOR_PANEL_ALT, details_r, border_radius=8)
+                    pg.draw.rect(window, COLOR_PANEL_BORDER, details_r, width=1, border_radius=8)
+
+                    sel_item = sellable_items[state['sell_idx']]
+                    window.blit(safe_render(h_font, sel_item.name.title(), True, COLOR_TEXT_GOLD), (695, 165))
+
+                    item_cnt = player.inventory.contents.get(sel_item, 0)
+                    details = [
+                        f"Owned: {item_cnt}",
+                        f"Sell Value: {sel_item.sell_price} Col each",
+                        f"Total Value: {sel_item.sell_price * item_cnt} Col",
+                        f"Item Level: {sel_item.level}"
+                    ]
+                    for d_idx, d_line in enumerate(details):
+                        window.blit(safe_render(stat_f, d_line, True, COLOR_TEXT_MAIN), (695, 200 + d_idx * 24))
+
+                    if sell_one_btn:
+                        sell_one_btn.draw(window)
+                    if sell_all_btn:
+                        sell_all_btn.draw(window)
+
+            # TAB 2: Character Info
+            elif current_tab == 2:
+                h_font = get_font(18, bold=True)
+                stat_f = get_font(14)
+                window.blit(safe_render(h_font, f"Adventurer Dossier: {player.name}", True, COLOR_TEXT_MAIN), (50, 145))
+
+                next_xp = xp_thresholds[player.level] if (xp_thresholds and player.level in xp_thresholds) else "N/A"
+                stats_left = [
+                    f"Level: {player.level}",
+                    f"Experience: {player.xp} / {next_xp}",
+                    f"Hit Points: {player.hp} / {player.maxhp}",
+                    f"Attack Power: {player.atk}",
+                    f"Accuracy: {round((player.accuracy + player.acu) / 10, 1)}%",
+                    f"Speed: {1000 - player.agi}",
+                    f"Magic: {player.mag} / {player.maxmag}",
+                    f"Col Balance: {player.col}"
                 ]
-                for d_idx, d_line in enumerate(details):
-                    window.blit(safe_render(stat_f, d_line, True, COLOR_TEXT_MAIN), (695, 200 + d_idx * 24))
+                for idx, s in enumerate(stats_left):
+                    col_c = COLOR_TEXT_GOLD if "Col" in s else COLOR_TEXT_MAIN
+                    window.blit(safe_render(stat_f, s, True, col_c), (55, 180 + idx * 24))
 
-                if sell_one_btn:
-                    sell_one_btn.draw(window)
-                if sell_all_btn:
-                    sell_all_btn.draw(window)
+                # Center Column: Market Classification & Location
+                window.blit(safe_render(h_font, "Market Information:", True, COLOR_TEXT_MAIN), (380, 145))
+                m_info = [
+                    f"Location: {marketplace.name.title()}",
+                    f"Market Class: Level {marketplace.level}",
+                    f"Salable Catalog: {len(marketplace.salable)} types",
+                    f"Current Progress: {player.progress}/32"
+                ]
+                for idx, m in enumerate(m_info):
+                    window.blit(safe_render(stat_f, m, True, COLOR_TEXT_MUTED), (385, 180 + idx * 24))
 
-        # TAB 2: Character Info
-        elif current_tab == 2:
-            h_font = get_font(18, bold=True)
-            stat_f = get_font(14)
-            window.blit(safe_render(h_font, f"Adventurer Dossier: {player.name}", True, COLOR_TEXT_MAIN), (50, 145))
+            # TAB 3: Black Market (Extensible placeholder for future shady features)
+            elif current_tab == 3:
+                h_font = get_font(19, bold=True)
+                body_font = get_font(15)
 
-            next_xp = xp_thresholds[player.level] if (xp_thresholds and player.level in xp_thresholds) else "N/A"
-            stats_left = [
-                f"Level: {player.level}",
-                f"Experience: {player.xp} / {next_xp}",
-                f"Hit Points: {player.hp} / {player.maxhp}",
-                f"Attack Power: {player.atk}",
-                f"Accuracy: {round((player.accuracy + player.acu) / 10, 1)}%",
-                f"Speed: {1000 - player.agi}",
-                f"Magic: {player.mag} / {player.maxmag}",
-                f"Col Balance: {player.col}"
-            ]
-            for idx, s in enumerate(stats_left):
-                col_c = COLOR_TEXT_GOLD if "Col" in s else COLOR_TEXT_MAIN
-                window.blit(safe_render(stat_f, s, True, col_c), (55, 180 + idx * 24))
+                window.blit(safe_render(h_font, "Greentown Underground Syndicate", True, COLOR_TEXT_GOLD), (50, 150))
+                desc1 = "A hooded merchant leans forward from the shadows..."
+                desc2 = "\"Psst... The underground market is not trading with novices today.\""
+                desc3 = "\"Prove your reputation further into the story, and our black market catalog will open.\""
+                window.blit(safe_render(body_font, desc1, True, COLOR_TEXT_MUTED), (50, 185))
+                window.blit(safe_render(body_font, desc2, True, COLOR_TEXT_MAIN), (50, 215))
+                window.blit(safe_render(body_font, desc3, True, COLOR_TEXT_MUTED), (50, 245))
 
-            # Center Column: Market Classification & Location
-            window.blit(safe_render(h_font, "Market Information:", True, COLOR_TEXT_MAIN), (380, 145))
-            m_info = [
-                f"Location: {marketplace.name.title()}",
-                f"Market Class: Level {marketplace.level}",
-                f"Salable Catalog: {len(marketplace.salable)} types",
-                f"Current Progress: {player.progress}/32"
-            ]
-            for idx, m in enumerate(m_info):
-                window.blit(safe_render(stat_f, m, True, COLOR_TEXT_MUTED), (385, 180 + idx * 24))
+                placeholder_box = pg.Rect(50, 285, 450, 60)
+                pg.draw.rect(window, COLOR_PANEL_ALT, placeholder_box, border_radius=6)
+                pg.draw.rect(window, COLOR_PANEL_BORDER, placeholder_box, width=1, border_radius=6)
+                window.blit(safe_render(body_font, "[ Black Market Expansion Slot - Ready For Exotic Items ]", True, COLOR_TEXT_GOLD), (70, 305))
 
-        # TAB 3: Black Market (Extensible placeholder for future shady features)
-        elif current_tab == 3:
-            h_font = get_font(19, bold=True)
-            body_font = get_font(15)
+            # Bottom Activity Log Panel
+            log_panel_rect = pg.Rect(30, 480, win_width - 60, 130)
+            pg.draw.rect(window, COLOR_PANEL_ALT, log_panel_rect, border_radius=8)
+            pg.draw.rect(window, COLOR_PANEL_BORDER, log_panel_rect, width=1, border_radius=8)
 
-            window.blit(safe_render(h_font, "Greentown Underground Syndicate", True, COLOR_TEXT_GOLD), (50, 150))
-            desc1 = "A hooded merchant leans forward from the shadows..."
-            desc2 = "\"Psst... The underground market is not trading with novices today.\""
-            desc3 = "\"Prove your reputation further into the story, and our black market catalog will open.\""
-            window.blit(safe_render(body_font, desc1, True, COLOR_TEXT_MUTED), (50, 185))
-            window.blit(safe_render(body_font, desc2, True, COLOR_TEXT_MAIN), (50, 215))
-            window.blit(safe_render(body_font, desc3, True, COLOR_TEXT_MUTED), (50, 245))
+            log_h_font = get_font(14, bold=True)
+            window.blit(safe_render(log_h_font, "MARKET DEALING SUMMARY & ACTIVITY LOG", True, COLOR_TEXT_MUTED), (45, 488))
 
-            placeholder_box = pg.Rect(50, 285, 450, 60)
-            pg.draw.rect(window, COLOR_PANEL_ALT, placeholder_box, border_radius=6)
-            pg.draw.rect(window, COLOR_PANEL_BORDER, placeholder_box, width=1, border_radius=6)
-            window.blit(safe_render(body_font, "[ Black Market Expansion Slot - Ready For Exotic Items ]", True, COLOR_TEXT_GOLD), (70, 305))
+            log_font = get_font(13)
+            for idx, line in enumerate(reversed(market_logs[-4:])):
+                txt_color = COLOR_TEXT_GOLD if "Purchased" in line or "Sold" in line else (COLOR_TEXT_RED if "expensive" in line else COLOR_TEXT_MAIN)
+                window.blit(safe_render(log_font, f"- {line}", True, txt_color), (45, 510 + idx * 20))
 
-        # Bottom Activity Log Panel
-        log_panel_rect = pg.Rect(30, 480, win_width - 60, 130)
-        pg.draw.rect(window, COLOR_PANEL_ALT, log_panel_rect, border_radius=8)
-        pg.draw.rect(window, COLOR_PANEL_BORDER, log_panel_rect, width=1, border_radius=8)
+            # Bottom Hints
+            hint_font = get_font(12)
+            hint_str = "[1-4 / Left-Right]: Switch Tabs   [Up/Down]: Select Item   [Enter]: Buy / Sell   [Esc]: Leave Market"
+            window.blit(safe_render(hint_font, hint_str, True, COLOR_TEXT_MUTED), (30, win_height - 25))
 
-        log_h_font = get_font(14, bold=True)
-        window.blit(safe_render(log_h_font, "MARKET DEALING SUMMARY & ACTIVITY LOG", True, COLOR_TEXT_MUTED), (45, 488))
-
-        log_font = get_font(13)
-        for idx, line in enumerate(reversed(market_logs[-4:])):
-            txt_color = COLOR_TEXT_GOLD if "Purchased" in line or "Sold" in line else (COLOR_TEXT_RED if "expensive" in line else COLOR_TEXT_MAIN)
-            window.blit(safe_render(log_font, f"- {line}", True, txt_color), (45, 510 + idx * 20))
-
-        # Bottom Hints
-        hint_font = get_font(12)
-        hint_str = "[1-4 / Left-Right]: Switch Tabs   [Up/Down]: Select Item   [Enter]: Buy / Sell   [Esc]: Leave Market"
-        window.blit(safe_render(hint_font, hint_str, True, COLOR_TEXT_MUTED), (30, win_height - 25))
-
-        pg.display.flip()
-        clock.tick(60)
-
-    # Clean up and refocus terminal
-    refocus_terminal(terminal_hwnd)
+            host.flip()
+            clock.tick(60)
+    finally:
+        host.close()
 
     # Print summary to terminal
     dprint(f"[{marketplace.name.title()}] Shopping completed. Bought: {items_bought} item(s) (-{col_spent} col), Sold: {items_sold} item(s) (+{col_earned} col). Current Balance: {player.col} col.")

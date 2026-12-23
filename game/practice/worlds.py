@@ -1,5 +1,6 @@
 
-# from actions import *
+from actions import dprint, dinput, define_xp_thresholds, bind_ui_context, get_ui
+from stages import HubMap
 from players import Fighter
 # from monsters import init_enemies, drops
 from misc import Hospital, Marketplace, Gym, Alchemy, Quit
@@ -24,6 +25,26 @@ def ensure_player_attributes(pc):
             pc.world = 1
     if pc.world == 2 and getattr(pc, 'progress', 0) >= 33:
         pc.progress = 0
+    defaults = {
+        'mercy': 0,
+        'monsters_seen': set(),
+        'defense': 0,
+        'points': 0,
+        'total_points': 0,
+        'hpp': 0,
+        'atkp': 0,
+        'acup': 0,
+        'magp': 0,
+        'agip': 0,
+        'sklp': 0,
+        'auto_battle': False,
+        'visited_rooms': {},
+        'map_state': None,
+        'bonus_encounters': [],
+    }
+    for attr, val in defaults.items():
+        if attr not in pc.__dict__:
+            setattr(pc, attr, val)
     return pc
 
 
@@ -35,7 +56,7 @@ class SaveLoad:
     def run(self, player=None, world=None, xp_thresholds=None):
         if self.list_saves() and player != None:
             dprint('1: Save\n2: Load\n3: Erase save\n4: Return\n')
-            user = input().strip().lower()
+            user = dinput().strip().lower()
             if user in ['','s','save','1','o','one','w','d','x','z','a','q','1: save']:
                 return self.save(player=player)
             elif user in ['l','load','2','t','two','r','f','g','y','6','5','2: load']:
@@ -69,7 +90,7 @@ class SaveLoad:
             
     def save(self, filename='', player:Fighter=None):
         dprint('Name your file (or hit enter for a default): ', end='')
-        user = input().strip().lower()
+        user = dinput().strip().lower()
         filename = user if user != '' else 'save_file'
         filename = filename + '.pkl'
         dprint(f'Your file is called: {filename}')
@@ -91,7 +112,7 @@ class SaveLoad:
 
         while True:
             dprint('Enter a number or file name to load (or hit enter to cancel): ', end='')
-            choice = input().strip().lower()
+            choice = dinput().strip().lower()
 
             if choice == '':
                 return True
@@ -121,7 +142,7 @@ class SaveLoad:
         for i, path in enumerate(saves, start=1):
             dprint(f'  {i}. {os.path.splitext(path)[0]}')
         dprint('Enter a number to delete (or hit enter to cancel): ', end='')
-        choice = input().strip()
+        choice = dinput().strip()
         if choice.isdigit() and 1 <= int(choice) <= len(saves):
             os.remove(saves[int(choice) - 1])
             dprint('Save deleted.')
@@ -139,7 +160,7 @@ class SaveLoad:
 
         while True:
             dprint('Enter a number or file name to load (or hit enter to cancel): ', end='')
-            choice = input().strip().lower()
+            choice = dinput().strip().lower()
 
             if choice == '':
                 return None
@@ -161,23 +182,26 @@ class WorldOne:
         self.world_monsters = [monster for monster in self.mon_list if 1 in monster.world]
         self.xp_thresholds:dict = define_xp_thresholds()
         self.save_system = SaveLoad(self.xp_thresholds)
+        bind_ui_context(world=self, xp_thresholds=self.xp_thresholds)
         self.pc = self.create_character()
+        bind_ui_context(player=self.pc, world=self, xp_thresholds=self.xp_thresholds)
         self.book_one = BookOne(self.pc, self.xp_thresholds)
         self.book_two = BookTwo(self.pc, self.xp_thresholds)
+        self.hub_map = HubMap()
         self.world_options = self.update_world_options()
 
     def create_character(self):
         if self.save_system.list_saves():
             dprint('You have a save file available. \nLoad? \n1: Y \n2: N')
-            uload = input().strip().lower()
+            uload = dinput().strip().lower()
             if uload in ['0','1','','!',')','q','`','y','t','g','h','u','6','7','yes','l','load','?','1: y','1: yes','1:y','sure','s','i would like to load the file thank you','one','uno','e','w','3','load? 1: y']:
                 pc = self.load()
                 if pc != None:
                     return ensure_player_attributes(pc)
         dprint('What is your name: ')
-        pname = input()
+        pname = dinput()
         dprint(f'Is {pname} male or female?')
-        ugender = input().strip().lower()
+        ugender = dinput().strip().lower()
         if ugender in ['2','f','3','female','fe','iron','not male','girl','g','ggs',f'{pname} is a female.','d','r','c','v','t','i','q','w','e','6','x','xx','fem','two','too','lady','l','wow, a lady knight!','h']:
             pgender = 'Female'
         else:
@@ -189,11 +213,11 @@ class WorldOne:
         if pname == 'admin':
             print(f'hello {pname}, enter the book number you would like to skip to:')
             try:
-                book = int(input().lower().strip())
+                book = int(dinput().lower().strip())
             except ValueError:
                 book = 1
             print(f'What would you actually like your name to be:')
-            pname = input().strip()
+            pname = dinput().strip()
             if book == 1:
                 pc = Fighter(pname, pgender, 10, 2, 0, 1, 690, 3)
             elif book == 2:
@@ -238,15 +262,17 @@ class WorldOne:
 
     def introdction(self):
         if self.pc.xp <= 0:
-            time.sleep(1)
+            ui = get_ui()
+            pause = ui.wait if (ui and ui.is_ready()) else time.sleep
+            pause(1)
             dprint('.   .   .')
-            time.sleep(1)
+            pause(1)
             sys.stdout.flush()
-            time.sleep(1)
+            pause(1)
             dprint(f'. . . {self.pc.name[-3:]} . . .')
-            time.sleep(1)
+            pause(1)
             dprint(f'. . . {self.pc.name}!')
-            time.sleep(.30)
+            pause(.30)
             dprint(f'Come one wake up, {self.pc.name}!')
             dprint('You just collapsed all the sudden are you ok?')
             dprint('Look, were still on our way back to town. Its not safe here!')
@@ -284,17 +310,21 @@ class WorldOne:
 
     def world_loop(self):
         while True:
+            bind_ui_context(player=self.pc, world=self, xp_thresholds=self.xp_thresholds)
             if getattr(self.pc, 'world', 1) >= 2 or self.pc.progress >= 33:
                 return True
 
-            print()
-            dprint(f'<<------->> {self.name} <<------->>',.085)
-            input(f'{self.pc.progress}/32 - {self.number}\n')
-            time.sleep(1)
-
             self.world_options = self.update_world_options()
 
-            action = get_list_option(self.world_options)
+            ui = get_ui()
+            if ui and ui.is_ready():
+                action = self.hub_map.pick_action(self.world_options, self)
+            else:
+                print()
+                dprint(f'<<------->> {self.name} <<------->>',.085)
+                dinput(f'{self.pc.progress}/32 - {self.number}\n')
+                time.sleep(1)
+                action = get_list_option(self.world_options)
 
             playing = action.run(self.pc, self, self.xp_thresholds)
 
@@ -330,7 +360,9 @@ class WorldTwo(WorldOne):
         self.pc.world = 2
         if getattr(self.pc, 'progress', 0) >= 33:
             self.pc.progress = 0
+        bind_ui_context(player=self.pc, world=self, xp_thresholds=self.xp_thresholds)
         self.book_two = BookTwo(self.pc, self.xp_thresholds)
+        self.hub_map = HubMap()
         self.world_options = self.update_world_options()
 
     def update_world_options(self):
@@ -353,16 +385,20 @@ class WorldTwo(WorldOne):
 
     def world_loop(self):
         while True:
+            bind_ui_context(player=self.pc, world=self, xp_thresholds=self.xp_thresholds)
             if getattr(self.pc, 'world', 2) > 2 or self.pc.progress >= 33:
                 return True
 
-            print()
-            dprint(f'<<------- {self.name} ------->>', .085)
-            input(f'{self.pc.progress}/32 - {self.number}\n')
-
             self.world_options = self.update_world_options()
 
-            action = get_list_option(self.world_options)
+            ui = get_ui()
+            if ui and ui.is_ready():
+                action = self.hub_map.pick_action(self.world_options, self)
+            else:
+                print()
+                dprint(f'<<------- {self.name} ------->>', .085)
+                dinput(f'{self.pc.progress}/32 - {self.number}\n')
+                action = get_list_option(self.world_options)
 
             playing = action.run(self.pc, self, self.xp_thresholds)
 

@@ -1,6 +1,7 @@
 
 from actions import *
 from monsters import init_enemies, Ally
+from stages import BattleStage
 
 
 class Battle:
@@ -14,6 +15,9 @@ class Battle:
         self.name = 'battle'
         self.battle_options = ['attack', 'special', 'item', 'run', 'auto/controlled']
         self.all_monsters = init_enemies()
+        self.last_outcome = 'victory'
+        self.story_hook = None
+        self._in_map_encounter = False
 
     def check_revived_allies(self):
         candidates = list(self.full_parti) + [a for a in self.active_player.allies if a not in self.full_parti]
@@ -47,36 +51,57 @@ class Battle:
                 self.active_player.mag = self.active_player.maxmag
         # describe the encounter
         dprint(f'You encounter a {self.active_monsters[-1].name}!')
-    
-        # begin battle
-        while self.active_player.is_alive() and len(self.active_monsters) != 0:
-            # handle the rounds
-            if seconds % 1000 == 1:
-                round_num += 1
-                dprint(f'Round {round_num}, FIGHT! ')
-            # handle the player's turn
-            ran = self.handle_fighter_turn(seconds, boss_dialog)
-            if ran:
-                self.active_monsters.clear()
-                self.full_parti.clear()
-            # go through the ally's turns
-            self.handle_ally_turns(seconds, boss_dialog)
-            # handle the monster's turns
-            self.handle_monster_turns(seconds)
-            if not self.active_player.is_alive():
-                self.active_teamates.clear()
-                self.full_parti.clear()
-                return False # tell the game the player is dead
-            # add monsters to the battle if it lasts too long
-            self.handle_additional_monsters(seconds, mon_list)
-            # increment seconds
-            seconds += 1
-        
-        self.active_teamates.clear()
-        self.full_parti.clear()
-        return True # tell the game the player is still alive
+
+        ui = get_ui()
+        prev_drawer = ui.viewport_drawer if (ui and ui.is_ready()) else None
+        if ui and ui.is_ready():
+            stage = BattleStage(self, is_boss=False)
+            ui.set_viewport_drawer(stage.draw)
+            ui.present(force=True)
+
+        try:
+            # begin battle
+            while self.active_player.is_alive() and len(self.active_monsters) != 0:
+                # handle the rounds
+                if seconds % 1000 == 1:
+                    round_num += 1
+                    dprint(f'Round {round_num}, FIGHT! ')
+                # handle the player's turn
+                ran = self.handle_fighter_turn(seconds, boss_dialog)
+                if ran:
+                    self.active_monsters.clear()
+                    self.full_parti.clear()
+                # go through the ally's turns
+                self.handle_ally_turns(seconds, boss_dialog)
+                # handle the monster's turns
+                self.handle_monster_turns(seconds)
+                if not self.active_player.is_alive():
+                    self.active_teamates.clear()
+                    self.full_parti.clear()
+                    return False # tell the game the player is dead
+                # add monsters to the battle if it lasts too long
+                self.handle_additional_monsters(seconds, mon_list)
+                # increment seconds
+                seconds += 1
+            
+            self.active_teamates.clear()
+            self.full_parti.clear()
+            return True # tell the game the player is still alive
+        finally:
+            if ui and ui.is_ready():
+                ui.set_viewport_drawer(prev_drawer)
+                ui.present(force=True)
 
     def battle(self, mon_list: list, dialog=None, collective=False, surprise=False, boss_dialog=None):
+        if self.story_hook and not self._in_map_encounter:
+            handled, outcome = self.story_hook(
+                mon_list=mon_list, dialog=dialog, collective=collective,
+                surprise=surprise, boss_dialog=boss_dialog,
+            )
+            if handled:
+                self.last_outcome = 'victory' if outcome else 'defeat'
+                return bool(outcome)
+
         # Initialize monsters
         to_use_mons = mon_list.copy()  # Create a copy of the monster list
         is_boss = False
@@ -111,70 +136,93 @@ class Battle:
                 dprint(f'A {self.active_monsters[-1].name} moves in to attack!')
 
         # Battle loop
+        ui = get_ui()
+        prev_drawer = ui.viewport_drawer if (ui and ui.is_ready()) else None
+        if ui and ui.is_ready():
+            stage = BattleStage(self, is_boss=is_boss)
+            ui.set_viewport_drawer(stage.draw)
+            ui.present(force=True)
+
         seconds = 1
         round_num = 0
-        while True:
-            # Handle rounds
-            if seconds % 1000 == 1:
-                round_num += 1
-                dprint(f'Round {round_num}, FIGHT!')
+        did_run = False
+        try:
+            while True:
+                # Handle rounds
+                if seconds % 1000 == 1:
+                    round_num += 1
+                    dprint(f'Round {round_num}, FIGHT!')
 
-            # Handle surprise attacks (story battles only)
-            if surprise and not is_boss:
-                dprint('Surprise round!')
-                ran = self.handle_fighter_turn(self.active_player.agi)
-                if ran:
+                # Handle surprise attacks (story battles only)
+                if surprise and not is_boss:
+                    dprint('Surprise round!')
+                    ran = self.handle_fighter_turn(self.active_player.agi)
+                    if ran:
+                        did_run = True
+                        to_use_mons.clear()
+                        self.active_monsters.clear()
+                        self.full_parti.clear()
+                    surprise = False
+
+                # Handle player's turn
+                ran = self.handle_fighter_turn(seconds, boss_dialog=boss_dialog if is_boss else None)
+                if ran and not is_boss:
+                    did_run = True
                     to_use_mons.clear()
                     self.active_monsters.clear()
                     self.full_parti.clear()
-                surprise = False
 
-            # Handle player's turn
-            ran = self.handle_fighter_turn(seconds, boss_dialog=boss_dialog if is_boss else None)
-            if ran and not is_boss:
-                to_use_mons.clear()
-                self.active_monsters.clear()
-                self.full_parti.clear()
+                # Handle ally turns
+                self.handle_ally_turns(seconds, boss_dialog)
 
-            # Handle ally turns
-            self.handle_ally_turns(seconds, boss_dialog)
+                # Check win condition
+                if len(to_use_mons) == 0 and len(self.active_monsters) == 0:
+                    self.active_teamates.clear()
+                    self.full_parti.clear()
+                    self.last_outcome = 'ran' if did_run else 'victory'
+                    return True
 
-            # Check win condition
-            if len(to_use_mons) == 0 and len(self.active_monsters) == 0:
-                self.active_teamates.clear()
-                self.full_parti.clear()
-                return True
+                # Add new monsters for story battles
+                if not is_boss and len(self.active_monsters) == 0 and to_use_mons:
+                    self.active_monsters.append(to_use_mons.pop())
+                    if self.active_monsters[-1] not in self.full_parti:
+                        self.full_parti.append(self.active_monsters[-1])
+                    dprint(f'A {self.active_monsters[-1].name} closes in!')
 
-            # Add new monsters for story battles
-            if not is_boss and len(self.active_monsters) == 0 and to_use_mons:
-                self.active_monsters.append(to_use_mons.pop())
-                if self.active_monsters[-1] not in self.full_parti:
-                    self.full_parti.append(self.active_monsters[-1])
-                dprint(f'A {self.active_monsters[-1].name} closes in!')
-
-            # Handle monster turns
-            self.handle_monster_turns(seconds)
-            if not self.active_player.is_alive():
-                self.active_teamates.clear()
-                self.full_parti.clear()
-                return False
-
-            # Handle boss turns (boss battles only)
-            if is_boss:
-                self.handle_boss_turns(seconds)
+                # Handle monster turns
+                self.handle_monster_turns(seconds)
                 if not self.active_player.is_alive():
                     self.active_teamates.clear()
                     self.full_parti.clear()
+                    self.last_outcome = 'defeat'
                     return False
 
-            seconds += 1
+                # Handle boss turns (boss battles only)
+                if is_boss:
+                    self.handle_boss_turns(seconds)
+                    if not self.active_player.is_alive():
+                        self.active_teamates.clear()
+                        self.full_parti.clear()
+                        self.last_outcome = 'defeat'
+                        return False
+
+                seconds += 1
+        finally:
+            if ui and ui.is_ready():
+                ui.set_viewport_drawer(prev_drawer)
+                ui.present(force=True)
 
     def handle_fighter_turn(self, seconds, boss_dialog=['']):
         if seconds % self.active_player.agi == 0:
             # prompt for battle option
-            for i in range(len(self.battle_options)):
-                print(f'{i + 1}: {self.battle_options[i]}')
-            option = input()
+            ui = get_ui()
+            if ui and ui.is_ready():
+                items = [(i + 1, opt) for i, opt in enumerate(self.battle_options)]
+                option = str(ui.choose_option(items, allow_enter_default=True))
+            else:
+                for i in range(len(self.battle_options)):
+                    print(f'{i + 1}: {self.battle_options[i]}')
+                option = dinput()
 
             if option in ['','1','0','f','F','fight','Fight','FIGHT','attack','a','A','Y','y','yes']:
                 # define target

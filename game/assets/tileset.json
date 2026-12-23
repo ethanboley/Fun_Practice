@@ -1,0 +1,222 @@
+{
+  "tile_size": 16,
+  "palette": [
+    [
+      24,
+      26,
+      37
+    ],
+    [
+      124,
+      133,
+      157
+    ],
+    [
+      74,
+      86,
+      108
+    ],
+    [
+      55,
+      63,
+      82
+    ],
+    [
+      33,
+      78,
+      37
+    ],
+    [
+      47,
+      118,
+      67
+    ],
+    [
+      112,
+      194,
+      104
+    ],
+    [
+      57,
+      31,
+      12
+    ],
+    [
+      122,
+      63,
+      31
+    ],
+    [
+      177,
+      173,
+      114
+    ],
+    [
+      184,
+      45,
+      27
+    ],
+    [
+      159,
+      147,
+      159
+    ],
+    [
+      186,
+      126,
+      94
+    ],
+    [
+      39,
+      139,
+      177
+    ],
+    [
+      124,
+      196,
+      244
+    ],
+    [
+      198,
+      178,
+      177
+    ],
+    [
+      22,
+      35,
+      53
+    ],
+    [
+      0,
+      27,
+      14
+    ],
+    [
+      32,
+      0,
+      0
+    ],
+    [
+      218,
+      224,
+      224
+    ]
+  ],
+  "assets": {
+    "grass": {
+      "category": "tile",
+      "solid": false,
+      "file": "tiles/grass.png"
+    },
+    "stone": {
+      "category": "tile",
+      "solid": false,
+      "file": "tiles/stone.png"
+    },
+    "path": {
+      "category": "tile",
+      "solid": false,
+      "file": "tiles/path.png"
+    },
+    "wall": {
+      "category": "tile",
+      "solid": true,
+      "file": "tiles/wall.png"
+    },
+    "water": {
+      "category": "tile",
+      "solid": true,
+      "file": "tiles/water.png"
+    },
+    "hero": {
+      "category": "sprite",
+      "solid": false,
+      "file": "sprites/hero.png"
+    },
+    "Stairs": {
+      "category": "tile",
+      "solid": false,
+      "file": "tiles/Stairs.png"
+    },
+    "Upstairs": {
+      "category": "tile",
+      "solid": false,
+      "file": "tiles/Upstairs.png"
+    },
+    "Slime": {
+      "category": "sprite",
+      "solid": false,
+      "file": "sprites/Slime.png"
+    },
+    "Brown_Worm": {
+      "category": "sprite",
+      "solid": false,
+      "file": "sprites/Brown_Worm.png"
+    },
+    "Cave_Entrance": {
+      "category": "tile",
+      "solid": false,
+      "file": "tiles/Cave_Entrance.png"
+    },
+    "Cave_Rock": {
+      "category": "tile",
+      "solid": true,
+      "file": "tiles/Cave_Rock.png"
+    },
+    "Brush": {
+      "category": "tile",
+      "solid": true,
+      "file": "tiles/Brush.png"
+    },
+    "Log_Fence": {
+      "category": "tile",
+      "solid": true,
+      "file": "tiles/Log_Fence.png"
+    },
+    "House_1": {
+      "category": "tile",
+      "solid": false,
+      "file": "tiles/House_1.png"
+    },
+    "House_2": {
+      "category": "tile",
+      "solid": false,
+      "file": "tiles/House_2.png"
+    },
+    "Boulder": {
+      "category": "tile",
+      "solid": true,
+      "file": "tiles/Boulder.png"
+    },
+    "Windworm": {
+      "category": "sprite",
+      "solid": false,
+      "file": "sprites/Windworm.png"
+    },
+    "Greedy_Badger": {
+      "category": "sprite",
+      "solid": false,
+      "file": "sprites/Greedy_Badger.png"
+    },
+    "Frenzy_Boar": {
+      "category": "sprite",
+      "solid": false,
+      "file": "sprites/Frenzy_Boar.png"
+    },
+    "Chest_1": {
+      "category": "tile",
+      "solid": false,
+      "file": "tiles/Chest_1.png"
+    },
+    "Cykloone": {
+      "category": "sprite",
+      "solid": false,
+      "file": "sprites/Cykloone.png"
+    },
+    "Cave_Slime": {
+      "category": "sprite",
+      "solid": false,
+      "file": "sprites/Cave_Slime.png"
+    }
+  }
+}

@@ -2,16 +2,24 @@
 import random
 import time
 import sys
-import msvcrt
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 from math import ceil
 import pygame as pg
-import win32gui as wg
-import win32com.client as wcc
+try:
+    import win32gui as wg
+    import win32com.client as wcc
+except ImportError:
+    wg = None
+    wcc = None
 import os
 import json
 import re
 
 from things_stuff import Skill, Spell, Spall
+from game_ui import GameExit, bind_ui_context, get_ui, init_ui, shutdown_ui
 
 
 
@@ -40,74 +48,86 @@ def choose_monster(player, monsters):
 
 
 
-def dprint(text:str | None = '', speed:float | None = 0.04, end:str | None = '\n',
-           story:bool | None = False, dialog:tuple | None = None, wrap:bool = False) -> None:
+def dprint(text: str | None = '', speed: float | None = 0.04,
+           end: str | None = '\n', story: bool | None = False,
+           dialog: tuple | None = None, wrap: bool = False) -> None:
     """
-    Writes text to the terminal one character at a time at a specified
-    speed with dynamic tags
+    Stream text character-by-character with dynamic timing tags and wrap.
+
+    Routes output to the persistent Pygame TerminalBox when active, or
+    falls back cleanly to sys.stdout when running headless in a console.
 
     ### Args:
-        *text* (`str` | `None`): The text to be printed. Defaults to an empty string.
-        *speed* (`float` | `None`): The delay in seconds between characters, defaults to 0.035.
-        *end* (`str` | `None`): The string appended after the text is fully printed. Defaults to a newline.
-        *story* (`bool` | `False`): story mode or not.
-        *dialog* (`tuple` (`mid_text_sleep`, `end_sleep`, `end_str`) | `None`): specific settings for quoting.
-        *wrap* (`bool` | `False`) line wrap at col 60 if True. 
+        *text* (`str` | `None`): The text to render. Defaults to `''`.
+        *speed* (`float` | `None`): Seconds per character (default `0.04`).
+        *end* (`str` | `None`): Trailing string appended on completion.
+        *story* (`bool` | `None`): Uses 0.05s pacing and waits at end.
+        *dialog* (`tuple` | `None`): `(mid_sleep, end_sleep, end_str)`.
+        *wrap* (`bool`): Word-wrap lines at box width (max 60 cols).
 
-    ### Returns: None
-
-    ### Tags: 
-         - `[#]` wait # seconds
-         - `[w]` wait 1 second
-         - `[s:#]` set speed to # seconds
-         - `[s]` reset speed
-         - `[p]` pause+newline
-         - `[r]` pause
+    ### Tags:
+         - `[#]` wait `#` seconds        - `[w]` wait 1 second
+         - `[s:#]` set speed to `#`      - `[s]` reset speed
+         - `[p]` pause + newline         - `[r]` pause
          - `[n]` newline
     """
-    # Early exit for empty text
-    if not text: 
-        sys.stdout.write(end)
+    end = '' if end is None else end
+    ui = get_ui()
+    gui = bool(ui and ui.is_ready())
+
+    def _emit(ch: str) -> None:
+        ui.terminal.write_char(ch) if gui else sys.stdout.write(ch)
+
+    if not text:
+        for ch in end:
+            _emit(ch)
+        gui and ui.present(force=True)
         return
 
-    # Text precessing, normalize to unix and replace only single newlines
+    # Normalize newlines and collapse soft linebreaks when wrapping
     text = text.replace('\r\n', '\n')
-    if wrap: text = re.sub(r'(?<!\n)\n(?!\n)', ' ', text)
+    wrap and (text := re.sub(r'(?<!\n)\n(?!\n)', ' ', text))
 
-    # Dialog setup, pause map adds time value to current_speed
-    stops = {'.':.05, ',':.02, '\n':.0008, '"':.035, '\'':.026, ';':.02, '?':.06,
-             '!':.045, '(':.0005, ')':.005, '*':.0015, '-':.001}
-    mid_text_sleep, end_sleep, dialog_end = dialog if dialog else (0, 0, end)
-    if dialog: end, story = dialog_end, False
+    stops = {'.': .05, ',': .02, '\n': .0008, '"': .035, "'": .026,
+             ';': .02, '?': .06, '!': .045, '(': .0005, ')': .005,
+             '*': .0015, '-': .001}
+    mid_sleep, end_sleep, dlg_end = dialog if dialog else (0, 0, end)
+    if dialog:
+        end = '' if dlg_end is None else dlg_end
+        story = False
 
-    base_speed = current_speed = 0.05 if story else speed
+    base_spd = 0.05 if story else max(0.0, 0.04 if speed is None else speed)
+    cur_spd = base_spd
     skip = False
 
-    # Tokenizer: define what tags look like, split text on them
-    tag_pat = re.compile(r'(\[(?:n|p|r|w|s|s:\d*\.?\d+|\d*\.?\d+)\])', re.IGNORECASE)
-    tokens = []
-    for part in tag_pat.split(text):
-        if not part: continue
-        # if tag, it becomes one token; otherwise, each character becomes its own token.
-        # 'Hi[w]!' becomes: [{'type': 'char', 'val': 'H'}, {'type': 'char', 'val': 'i'}, {'type': 'tag', 'val': '[w]'}, {'type': 'char', 'val': '!'}]
-        tokens += [{'type': 'tag', 'val': part}] if tag_pat.match(part) else [{'type': 'char', 'val': c} for c in part]
+    # Tokenize inline tags while splitting regular text into single chars
+    tag_pat = re.compile(
+        r'(\[(?:n|p|r|w|s|s:\d*\.?\d+|\d*\.?\d+)\])', re.IGNORECASE
+    )
+    tokens = [
+        tok
+        for part in tag_pat.split(text) if part
+        for tok in (
+            [{'type': 'tag', 'val': part}] if tag_pat.match(part)
+            else [{'type': 'char', 'val': c} for c in part]
+        )
+    ]
 
-    def _wait_enter():
-        while msvcrt.getch() not in (b'\r', b'\n'): pass
-
-    # Word wrap pass: replace text in tokens such that each line wraps at col 60
+    # Word-wrap pass bounded to 60 cols (or narrower if window shrunk)
     if wrap:
-        col, limit = 0, 60
-        def _next_word_len(i):
+        col = 0
+        limit = min(60, ui.terminal.max_cols) if gui else 60
+
+        def _next_word_len(idx: int) -> int:
             n = 0
-            for t in tokens[i:]:
-                if t['type'] == 'char' and t['val'] in (' ', '\n'): 
+            for t in tokens[idx:]:
+                if t['type'] == 'char' and t['val'] in (' ', '\n'):
                     break
-                if t['type'] == 'tag' and t['val'].lower() in ('[n]', '[p]'): 
+                if t['type'] == 'tag' and t['val'].lower() in ('[n]', '[p]'):
                     break
-                if t['type'] == 'char': 
-                    n += 1
+                n += 1 if t['type'] == 'char' else 0
             return n
+
         i = 0
         while i < len(tokens):
             t = tokens[i]
@@ -115,74 +135,204 @@ def dprint(text:str | None = '', speed:float | None = 0.04, end:str | None = '\n
                 col = 0
             elif t['type'] == 'char':
                 c = t['val']
-                if c == '\n': 
+                if c == '\n':
                     col = 0
                 elif c == ' ':
-                    # THE FIX: If we are at the start of a line, delete the space token
                     if col == 0:
                         t['val'] = ''
-                    elif col + 1 + _next_word_len(i+1) > limit:
-                        t['val'] = '\n'
-                        col = 0
+                    elif col + 1 + _next_word_len(i + 1) > limit:
+                        t['val'], col = '\n', 0
                     else:
                         col += 1
                 elif c == '-':
                     col += 1
-                    if col + _next_word_len(i+1) > limit:
-                        tokens.insert(i+1, {'type': 'char', 'val': '\n'})
-                else: 
+                    if col + _next_word_len(i + 1) > limit:
+                        tokens.insert(i + 1, {'type': 'char', 'val': '\n'})
+                else:
                     col += 1
             i += 1
 
-    # Main render loop: process tag behavior, write all else apropriately
+    def _poll_skip() -> bool:
+        if gui:
+            unhandled = []
+            skipped = False
+            for ev in ui.poll_events():
+                is_skip_key = (
+                    ev.type == pg.KEYDOWN
+                    and ev.key in (pg.K_RETURN, pg.K_KP_ENTER)
+                    and not getattr(ev, 'repeat', 0)
+                )
+                is_skip_click = (
+                    ev.type == pg.MOUSEBUTTONDOWN and ev.button == 1
+                    and ui.terminal.rect.collidepoint(ev.pos)
+                )
+                is_repeat_return = (
+                    ev.type == pg.KEYDOWN
+                    and ev.key in (pg.K_RETURN, pg.K_KP_ENTER)
+                    and getattr(ev, 'repeat', 0)
+                )
+                if is_skip_key or is_skip_click:
+                    skipped = True
+                elif is_repeat_return:
+                    # Drop held Return auto-repeats so they never bleed into future dprint calls
+                    continue
+                elif ev.type in (pg.KEYDOWN, pg.MOUSEBUTTONDOWN):
+                    unhandled.append(ev)
+            ui.requeue_events(unhandled)
+            return skipped
+        if not msvcrt:
+            return False
+        ch = msvcrt.getch() if msvcrt.kbhit() else b''
+        ch in (b'\x00', b'\xe0') and msvcrt.kbhit() and msvcrt.getch()
+        return ch in (b'\r', b'\n')
+
+    def _wait_enter() -> None:
+        if not gui:
+            if msvcrt and sys.stdin and sys.stdin.isatty():
+                while msvcrt.getch() not in (b'\r', b'\n'):
+                    pass
+            else:
+                input()
+            return
+        ui.terminal.waiting_continue = True
+        try:
+            while True:
+                for ev in ui.poll_events():
+                    if ev.type == pg.KEYDOWN and ev.key in (
+                        pg.K_RETURN, pg.K_KP_ENTER, pg.K_SPACE
+                    ):
+                        return
+                    if ev.type == pg.MOUSEBUTTONDOWN and ev.button == 1:
+                        return
+                ui.present(force=True)
+                ui.clock.tick(60)
+        finally:
+            ui.terminal.waiting_continue = False
+
+    # Sub-millisecond budget keeps fast speeds (e.g. 0.0005s) accurate at 60Hz
+    budget = 0.0
+    last_t = time.perf_counter()
+
+    def _consume_delay(delay: float) -> None:
+        nonlocal skip, budget, last_t
+        if skip or delay <= 0:
+            last_t = time.perf_counter()
+            return
+        if not gui:
+            time.sleep(delay)
+            skip |= _poll_skip()
+            last_t = time.perf_counter()
+            return
+        now = time.perf_counter()
+        if (now - last_t) > 0.05:
+            last_t = now
+        budget -= delay
+        while budget < 0 and not skip:
+            ui.present()
+            skip |= _poll_skip()
+            if skip:
+                break
+            now = time.perf_counter()
+            budget += now - last_t
+            last_t = now
+            if budget < -0.002:
+                time.sleep(min(-budget, 0.006))
+
+    # Main render loop
     for tok in tokens:
         if tok['type'] == 'tag':
             tag = tok['val'].lower()
-            if   tag == '[n]':
-                sys.stdout.write('\n')
+            if tag == '[n]':
+                _emit('\n')
             elif tag == '[p]':
-                # The `(not skip) and func()` pattern is a short-circuit evaluation,
-                # only calls func() if skip is False
+                gui and not skip and ui.present(force=True)
                 (not skip) and _wait_enter()
-                sys.stdout.write('\n')
+                _emit('\n')
+                last_t, budget = time.perf_counter(), 0.0
             elif tag == '[r]':
+                gui and not skip and ui.present(force=True)
                 (not skip) and _wait_enter()
+                last_t, budget = time.perf_counter(), 0.0
             elif tag == '[s]':
-                current_speed = base_speed
+                cur_spd = base_spd
             elif tag == '[w]':
-                (not skip) and time.sleep(1.0)
+                _consume_delay(1.0)
             elif tag.startswith('[s:'):
-                current_speed = float(tag[3:-1])
+                cur_spd = max(0.0, float(tag[3:-1]))
             else:
-                (not skip) and time.sleep(float(tag[1:-1]))
+                _consume_delay(max(0.0, float(tag[1:-1])))
             continue
-        
-        # write c tokens to the screen
-        c = tok['val']
-        if not c: 
-            continue
-        sys.stdout.write(c); sys.stdout.flush() if not skip else None
-        if not skip:
-            if dialog:
-                time.sleep(mid_text_sleep + stops.get(c, 0))
-            elif c != '\n':
-                time.sleep(current_speed)
-        ch = msvcrt.getch() if not skip and msvcrt.kbhit() else b'' # b'' fails both following checks (doesn't matter, ch is not used until next iteration)
-        skip |= ch in (b'\r', b'\n') # |= is a bitwise or operator equivalent to skip = skip or ch in (...)
-        ch in (b'\x00', b'\xe0') and msvcrt.kbhit() and msvcrt.getch() # another sort circuit calling getch to clear the 2nd bit if the first 2 are true
 
-    # add proper end chaacter and exit
-    sys.stdout.write(end)
-    if dialog:
-        time.sleep(end_sleep)
+        c = tok['val']
+        if not c:
+            continue
+        _emit(c)
+        (not gui) and (not skip) and sys.stdout.flush()
+        if not skip:
+            delay = (
+                mid_sleep + stops.get(c, 0) if dialog
+                else (cur_spd if c != '\n' else 0.0)
+            )
+            _consume_delay(delay)
+            gui and (skip := skip or _poll_skip())
+        elif gui:
+            ui.present()
+
+    for ch in end:
+        _emit(ch)
+    gui and ui.present(force=True)
+    if dialog and end_sleep > 0:
+        _consume_delay(end_sleep)
     if story and not skip:
         _wait_enter()
-        sys.stdout.write('\n')
+        _emit('\n')
+        gui and ui.present(force=True)
+
+
+def dinput(prompt: str | None = '', default: str = '',
+           speed: float = 0.0) -> str:
+    """
+    Read a line of user input from the Pygame TerminalBox when active, or
+    fall back to Python's built-in input() in headless console mode.
+
+    ### Args:
+        *prompt* (`str` | `None`): Optional prompt shown before reading input.
+        *default* (`str`): Fallback value returned when input is empty.
+        *speed* (`float`): Character delay if *prompt* streams via dprint.
+
+    ### Returns:
+        `str`: The user's entered line, or *default* if submitted blank.
+    """
+    ui = get_ui()
+    gui = bool(ui and ui.is_ready())
+
+    if prompt:
+        if speed > 0:
+            dprint(prompt, speed=speed, end='')
+        elif gui:
+            ui.terminal.write_text(prompt)
+            ui.present(force=True)
+        else:
+            sys.stdout.write(prompt)
+            sys.stdout.flush()
+
+    if gui:
+        return ui.read_line(default=default)
+
+    val = input()
+    return val if val != '' else default
 
 
 
 def display_health(player):
-    percent = (player.hp / player.maxhp) * 100
+    maxhp = getattr(player, 'maxhp', getattr(player, 'hp', 1))
+    ui = get_ui()
+    if ui and ui.is_ready():
+        ui.terminal.write_health_bar(player.name, player.hp, maxhp)
+        ui.present(force=True)
+        return
+
+    percent = (player.hp / maxhp) * 100
 
     if 50 < percent <= 100:
         ansi_code = '\033[38;2;0;160;10m' # Green RGB:0,160,10
@@ -221,8 +371,23 @@ def get_validated_input(prompt, options):
     if not options:
         dprint('No options to choose from. ')
         return None
-    
+
     dprint(prompt)
+    ui = get_ui()
+    if ui and ui.is_ready():
+        items = []
+        for i, option in enumerate(options, start=1):
+            if isinstance(option, Skill):
+                label = (f'{option.name}; cost: {option.cost}, '
+                         f'cooldown: {option.cooldown}, power: {option.damage}')
+            else:
+                try:
+                    label = option.name
+                except AttributeError:
+                    label = option[0].name
+            items.append((i, label))
+        return ui.choose_option(items, allow_enter_default=True)
+
     while True:
         for i, option in enumerate(options, start=1):
             if isinstance(option, Skill):
@@ -261,11 +426,16 @@ def get_dict_option(options:dict):
     return key
 
 
-def initialize_pygame():
+def initialize_pygame(gui: bool = True):
     pg.init()
     pg.mixer.init()
-    os.system('cls')
+    if gui:
+        init_ui()
+        dprint('Press enter to start . . . ', speed=0.015, end='')
+        dinput()
+        return
 
+    os.system('cls')
     input('Press enter to start . . . ')
 
 
@@ -304,26 +474,31 @@ def attack_timing_window(monster, player) -> int:
     # initialize the hit condition
     hit_v = 1000
 
-    # Set the width and height of the window
+    # Set logical bar canvas dimensions
     window_width = 1000
     window_height = 100
 
     # Panic timer
     passes = 0
 
-    # Create the window
-    window = pg.display.set_mode((window_width, window_height))
-    pg.display.set_caption(f'ATTACK!!! {chances - passes} chances remaining!')
+    ui = get_ui()
+    gui = bool(ui and ui.is_ready())
 
-    # window control 
-    # Find the window handle
-    hwnd = pg.display.get_wm_info()['window']
-    chwnd = wg.GetForegroundWindow()
-    
-    # Bring the window to the foreground using some butt janky scripting found on stackoverflow
-    shell = wcc.Dispatch('WScript.Shell')
-    shell.SendKeys(' ') # I have actually no idea why this works but it does
-    wg.SetForegroundWindow(hwnd)
+    if gui:
+        prev_drawer = ui.viewport_drawer
+        panel = pg.Surface((window_width, 160))
+        chwnd = None
+        window = None
+    else:
+        prev_drawer = None
+        window = pg.display.set_mode((window_width, window_height))
+        pg.display.set_caption(f'ATTACK!!! {chances - passes} chances remaining!')
+        hwnd = pg.display.get_wm_info()['window']
+        chwnd = wg.GetForegroundWindow() if wg else None
+        if wcc and wg:
+            shell = wcc.Dispatch('WScript.Shell')
+            shell.SendKeys(' ')
+            wg.SetForegroundWindow(hwnd)
 
     # Define colors
     BLACK = (80, 80, 80) # value to be used for testing
@@ -376,101 +551,114 @@ def attack_timing_window(monster, player) -> int:
     # Initialize the clock
     clock = pg.time.Clock()
 
+    def _score_hit() -> int:
+        if target_x <= slider_x <= target_x + target_width:
+            distance = abs(slider_x - (target_x + target_width / 2))
+            val = round((distance / (target_width / 2)) * player.accuracy)
+        elif sub1_x <= slider_x < target_x:
+            distance = abs(sub1_x + sub1_width - slider_x)
+            normalized_distance = distance / sub1_width
+            val = round(player.accuracy + normalized_distance * player.acu)
+        elif target_x + target_width < slider_x <= sub2_x + sub2_width:
+            distance = slider_x - sub2_x
+            normalized_distance = distance / sub2_width
+            val = round(
+                player.accuracy
+                + (player.accuracy + player.acu - player.accuracy)
+                * normalized_distance
+            )
+        else:
+            if slider_x < sub1_x:
+                distance = abs(slider_x - sub1_x)
+                maxdist = max(1, sub1_x - bar_x)
+            else:
+                distance = abs(slider_x - (sub2_x + sub2_width))
+                maxdist = max(1, bar_x + bar_length - (sub2_x + sub2_width))
+            normalized_distance = min(distance / maxdist, 1)
+            val = round(
+                (player.accuracy + player.acu)
+                + normalized_distance * (1000 - (player.accuracy + player.acu))
+            )
+        return max(0, min(1000, val))
+
+    def _draw_timing(target_surf: pg.Surface, y_offset: int = 0) -> None:
+        target_surf.fill(PURPLE)
+        pg.draw.rect(target_surf, RED, (bar_x, bar_y + y_offset, bar_length, bar_height))
+        pg.draw.rect(target_surf, RED_ORANGE, (sub1_x, sub1_y + y_offset, sub1_width, sub1_height))
+        pg.draw.rect(target_surf, RED_ORANGE, (sub2_x, sub2_y + y_offset, sub2_width, sub2_height))
+        pg.draw.rect(target_surf, YELLOW_ORANGE, ((target_x + sub1_x) // 2, sub1_y + y_offset, (target_width * 2 + sub1_width * 2) // 2, sub1_height))
+        pg.draw.rect(target_surf, YELLOW, ((target_x + ((target_x + sub1_x) // 2)) // 2, sub1_y + y_offset, target_width + sub1_width // 2, sub1_height))
+        pg.draw.rect(target_surf, GREEN, (target_x, target_y + y_offset, target_width, target_height))
+        pg.draw.rect(target_surf, BLUE, (slider_x, bar_y + y_offset - (slider_height - bar_height) // 2, slider_width, slider_height))
+
+    if gui:
+        def _vp_draw(screen: pg.Surface, vp: pg.Rect) -> None:
+            if prev_drawer is not None:
+                prev_drawer(screen, vp)
+            _draw_timing(panel, y_offset=46)
+            lbl = ui.stage_font_title.render(
+                f"ATTACK {monster.name}!  {chances - passes} chances left  [Enter / Click]",
+                True, (246, 206, 90),
+            )
+            panel.blit(lbl, (panel.get_width() // 2 - lbl.get_width() // 2, 12))
+            dst = ui.fit_rect(panel.get_width(), panel.get_height(), vp.inflate(-24, -24))
+            scaled = pg.transform.smoothscale(panel, dst.size)
+            screen.blit(scaled, dst)
+            pg.draw.rect(screen, (120, 145, 195), dst, width=2, border_radius=6)
+
+        ui.set_viewport_drawer(_vp_draw)
+
     # Main loop
     running = True
-    while True:
-        for event in pg.event.get():
-            if event.type == pg.QUIT:
+    try:
+        while True:
+            events = ui.poll_events() if gui else pg.event.get()
+            for event in events:
+                if event.type == pg.QUIT:
+                    hit_v = 1000
+                    running = False
+                    break
+                if event.type == pg.KEYDOWN and event.key in (
+                    pg.K_RETURN, pg.K_KP_ENTER, pg.K_SPACE
+                ):
+                    hit_v = _score_hit()
+                    running = False
+                    break
+                if gui and event.type == pg.MOUSEBUTTONDOWN and event.button == 1:
+                    if ui.viewport_rect.collidepoint(event.pos):
+                        hit_v = _score_hit()
+                        running = False
+                        break
+
+            if not running:
+                if not gui:
+                    wg and chwnd and wg.SetForegroundWindow(chwnd)
+                    pg.quit()
+                return hit_v
+
+            slider_x += slider_direction
+            if slider_x <= bar_x or slider_x + slider_width >= bar_x + bar_length:
+                slider_direction = -slider_direction
+                passes += 1
+                if not gui:
+                    pg.display.set_caption(f'ATTACK!!! {chances - passes} chances remaining!')
+
+            if passes >= chances:
                 hit_v = 1000
                 running = False
-                break
-            elif event.type == pg.KEYDOWN:
-                if event.key == pg.K_RETURN:
-                    if target_x <= slider_x <= target_x + target_width:
-                        # Center field
-                        distance = abs(slider_x - (target_x + target_width / 2))
-                        hit_v = round((distance / (target_width / 2)) * player.accuracy)
-                        running = False
-                        break
-                    elif sub1_x <= slider_x < target_x:
-                        # Left subfield
-                        distance = abs(sub1_x + sub1_width - slider_x)
-                        normalized_distance = distance / sub1_width
-                        hit_v = round(player.accuracy + normalized_distance * player.acu)
-                        running = False
-                        break
-                    elif target_x + target_width < slider_x <= sub2_x + sub2_width:
-                        # Right subfield
-                        distance = slider_x - sub2_x  # Calculate distance from the slider to the near edge of sub2
-                        normalized_distance = distance / sub2_width  # Normalize the distance (0 at the near edge, 1 at the far edge)
-                        hit_v = round(player.accuracy + (player.accuracy + player.acu - player.accuracy) * normalized_distance)
-                        running = False
-                        break
-                    else:
-                        # Outer field
-                        if slider_x < sub1_x:
-                            # Beyond the left subfield
-                            distance = abs(slider_x - sub1_x)
-                            maxdist = sub1_x - bar_x
-                        else:
-                            # Beyond the right subfield
-                            distance = abs(slider_x - (sub2_x + sub2_width))
-                            maxdist = bar_x + bar_length - (sub2_x + sub2_width)
-                        normalized_distance = min(distance / maxdist, 1)
-                        hit_v = round((player.accuracy + player.acu) + normalized_distance * (1000 - (player.accuracy + player.acu)))
-                        running = False
-                        break
+                continue
 
-        # result found; set focus back to console, kill window, return result, do not draw again, do not pass go, do not collect $200.
-        if not running:
-            wg.SetForegroundWindow(chwnd)
-            pg.quit()
-            return hit_v
+            if gui:
+                ui.present(force=True)
+            else:
+                _draw_timing(window, y_offset=0)
+                pg.display.flip()
 
-        # Move the slider
-        slider_x += slider_direction
-
-        # Reverse the direction if the slider reaches the bar ends
-        if slider_x <= bar_x or slider_x + slider_width >= bar_x + bar_length:
-            slider_direction = -slider_direction
-
-            # keep track of the number of times this has occured
-            passes += 1
-        
-            # Update the displayed timer
-            pg.display.set_caption(f'ATTACK!!! {chances - passes} chances remaining!')
-        
-        # Check if the player has run out of chances
-        if passes >= chances:
-            hit_v = 1000
-            running = False
-
-        # Clear the window
-        window.fill(PURPLE)
-
-        # Draw the bar
-        pg.draw.rect(window, RED, (bar_x, bar_y, bar_length, bar_height))
-        
-        # Draw the sub_target areas
-        pg.draw.rect(window, RED_ORANGE, (sub1_x, sub1_y, sub1_width, sub1_height))
-        pg.draw.rect(window, RED_ORANGE, (sub2_x, sub2_y, sub2_width, sub2_height))
-
-        # These bars are just to add a bit more color
-        pg.draw.rect(window, YELLOW_ORANGE, ((target_x + sub1_x) // 2, sub1_y, (target_width * 2 + sub1_width * 2) // 2, sub1_height))
-        pg.draw.rect(window, YELLOW, ((target_x + ((target_x + sub1_x) // 2)) // 2, sub1_y, target_width + sub1_width // 2, sub1_height))
-
-        # Draw the target area
-        pg.draw.rect(window, GREEN, (target_x, target_y, target_width, target_height))
-
-        # Draw the slider
-        pg.draw.rect(window, BLUE, (slider_x, bar_y - (slider_height - bar_height) // 2, slider_width, slider_height))
-
-        # Update the display
-        pg.display.flip()
-
-
-        # Set the frame rate to 120 FPS
-        clock.tick(fps)
+            clock.tick(fps)
+    finally:
+        if gui:
+            ui.set_viewport_drawer(prev_drawer)
+            ui.present(force=True)
 
 
 def play_BGM():
@@ -478,9 +666,14 @@ def play_BGM():
 
 
 def basic_player_prompt(*prompts):
-    '''
-    
-    '''
+    """Display response choices and return the 1-based selected index."""
+    ui = get_ui()
+    if ui and ui.is_ready():
+        dprint('[r]', speed=0.0, end='')
+        dprint('Select response: ')
+        items = [(i + 1, f'<< "{p}" >>') for i, p in enumerate(prompts)]
+        return ui.choose_option(items, allow_enter_default=True)
+
     input()
 
     while True:
@@ -491,7 +684,7 @@ def basic_player_prompt(*prompts):
             dprint(f'{i + 1}:  << "{prompts[i]}" >>', .008)
 
         user_in = input('Enter the number: ').strip()
-
+        
         if user_in == '':
             user_in = '1'  # Default to the first option
 

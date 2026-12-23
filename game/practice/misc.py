@@ -16,6 +16,8 @@ class Hospital:
     def run(self, player=None, world=None, xp_thresholds=None):
         try:
             return run_hospital_gui(self, player, world, xp_thresholds)
+        except GameExit:
+            raise
         except Exception:
             import traceback, pygame as pg
             traceback.print_exc()
@@ -32,7 +34,7 @@ class Hospital:
         dprint('What seems to be the problem today! ')
         for i in range(len(options)):
             print(f'{i + 1}: {options[i]}')
-        return input()
+        return dinput()
 
     def resolve(self, player, xp_thresholds, world):
         choice_task = self.welcome()
@@ -170,6 +172,8 @@ class Marketplace():
     def run(self, player=None, world=None, xp_thresholds=None):
         try:
             return run_marketplace_gui(self, player, world, xp_thresholds)
+        except GameExit:
+            raise
         except Exception:
             import traceback, pygame as pg
             traceback.print_exc()
@@ -193,7 +197,7 @@ class Marketplace():
         self.stock_inventory()
         for i in range(len(options)):
             print(f'{i + 1}: {options[i]}')
-        return input()
+        return dinput()
     
     def resolve(self, player):
         choice_task = self.welcome()
@@ -201,7 +205,7 @@ class Marketplace():
         if choice_task in ['','sell','Sell','SELL','1','S','s','0','buy from me!']:
             self.buy(player)
             dprint('Would you like to stay in the market?')
-            user = input('1: Yes\n2: No\n')
+            user = dinput('1: Yes\n2: No\n')
         
             if user in ['','y','Y','1','0','Yes','YES','yes','sure']:
                 return self.resolve(player)
@@ -211,7 +215,7 @@ class Marketplace():
         elif choice_task in ['2','Buy','buy','B','b','what have you got?']:
             self.sell(player)
             dprint('Would you like to stay in the market?')
-            user = input('\n1: Yes \n2: No\n')
+            user = dinput('\n1: Yes \n2: No\n')
         
             if user in ['','y','Y','1','0','Yes','YES','yes','sure']:
                 return self.resolve(player)
@@ -221,7 +225,7 @@ class Marketplace():
         elif choice_task in ['information','info','Information','Info','3','i','I']:
             self.give_info(player, self.xp_thresholds, self.world)
             dprint('Would you like to stay in the market?')
-            user = input('\n1: Yes \n2: No\n')
+            user = dinput('\n1: Yes \n2: No\n')
         
             if user in ['','y','Y','1','0','Yes','YES','yes','sure']:
                 return self.resolve(player)
@@ -232,7 +236,7 @@ class Marketplace():
             survived = self.black_market(player)
             if survived:
                 dprint('Would you like to stay in the market?')
-                user = input('\n1: Yes \n2: No\n')
+                user = dinput('\n1: Yes \n2: No\n')
 
                 if user in ['','y','Y','1','0','Yes','YES','yes','sure']:
                     return self.resolve(player)
@@ -260,13 +264,13 @@ class Marketplace():
 
                 dprint(f'Let\'s see, this {to_sell.name} is worth {to_sell.sell_price} col.')
                 dprint('Would you like to sell it?')
-                choice = input('1: Yes \n2: No \n')
+                choice = dinput('1: Yes \n2: No \n')
                 if choice in ['', 'y', 'Y', 'yes', 'Yes', 'YES', '0', '1', 'of course!']:
                     player.inventory.remove_item(to_sell)
                     player.col += to_sell.sell_price
                     dprint(f'{player.name} has {player.col} col!')
                     dprint('would you like to sell more?')
-                    choice = input('1: Yes \n2: No \n')
+                    choice = dinput('1: Yes \n2: No \n')
                     if choice not in ['', 'y', 'Y', 'yes', 'Yes', 'YES', '0', '1', 'of course!']:
                         break
                 else:
@@ -281,7 +285,7 @@ class Marketplace():
         else: 
             while True:
                 dprint(f'Can I interest you in some exotic curios?')
-                choice = input('1: Yes \n2: No \n')
+                choice = dinput('1: Yes \n2: No \n')
                 if choice in ['', 'y', 'Y', 'yes', 'Yes', 'YES', '0', '1', 'of course!']:
                     if player.col == 0:
                         dprint('Oop, well, you don\'t actually have any more money!')
@@ -295,14 +299,14 @@ class Marketplace():
                         dprint(f'Ah, I see our {to_buy.name} interests you') 
                         dprint(f'it costs only {to_buy.sell_price} col.')
                         dprint('Would you like to buy it?')
-                        choice = input('1: Yes \n2: No \n')
+                        choice = dinput('1: Yes \n2: No \n')
                         if choice in ['', 'y', 'Y', 'yes', 'Yes', 'YES', '0', '1', 'of course!']:
                             player.inventory.add_item(to_buy)
                             player.col -= to_buy.sell_price
                             self.update_inventory(to_buy)
                             dprint(f'You have {player.col} col!')
                         dprint('would you like to buy more?')
-                        choice = input('1: Yes \n2: No \n')
+                        choice = dinput('1: Yes \n2: No \n')
                         if choice not in ['', 'y', 'Y', 'yes', 'Yes', 'YES', '0', '1', 'of course!']:
                             print('done browsin\' huh, good buy then?')
                             break
@@ -373,7 +377,7 @@ class Gym():
                 lorp = ['learn','replace','nevermind'] # lorp: Learn or Replace
                 for i in range(len(lorp)):
                     print(f'{i + 1}: {lorp[i]}')
-                ans = input()
+                ans = dinput()
             
                 if ans in ['0','1','l','L','Learn','learn','LEARN']: # if learn new
                     player.add_skill(self.learnables)
@@ -391,7 +395,7 @@ class Gym():
                 dprint('would you like to replace a skill you know?')
                 print('1: replace a skill\n2: Nevermind\n')
 
-                ans = input().lower().strip()
+                ans = dinput().lower().strip()
                 if ans in ['1','0','r','replace','repl','e','','d','f','t','4','5']: # if replace known
                     player.remove_skill()
                     player.add_skill(self.learnables)
@@ -440,7 +444,7 @@ class Alchemy:
             potential += ingredient.potency
             dprint(f'Compound potential: {potential}')
             dprint('Would you like to add more?\n1: Yes\n2: No\n')
-            if input().lower().strip() in [' ', 'no', 'n', '2']:
+            if dinput().lower().strip() in [' ', 'no', 'n', '2']:
                 break
         
         dprint('Select something to produce with this compound:')
@@ -459,7 +463,7 @@ class Quit:
     
     def run(self, player=None, world=None, xp_thresholds=None):
         print('keep playing? \n1: No \n2: Yes')
-        sure = input()
+        sure = dinput()
         if sure.strip() in ['2','3','y','Y','yes','Yes','YES','sure','definitely','p','P','2: Y','yep!']:
             return True
         return False
